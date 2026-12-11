@@ -48,7 +48,7 @@ function pdfPost(): NormalizedPost {
     kind: 'document',
     caption: 'Annual report',
     media: {
-      fileId: 'tg-file',
+      fileId: 1,
       fileName: 'report.pdf',
       mimeType: 'application/pdf'
     },
@@ -68,7 +68,12 @@ function makeClient(pdf: Buffer, maxPages: number) {
     store: { getState: () => undefined, setState: () => {}, deleteState: () => {} } as never,
     logger,
     pairing: { clear: async () => {}, notify: async () => {} } as never,
-    downloadMedia: async () => pdf,
+    downloadMedia: async () => ({
+      kind: 'buffer',
+      buffer: pdf,
+      size: pdf.length,
+      mime: 'application/pdf'
+    }),
     getAdminUserId: () => undefined
   })
 
@@ -91,7 +96,7 @@ describe('PDF posting', () => {
     expect(result).toEqual({ jid: '120363431887786590@newsletter', messageId: 'WA-2' })
     expect(sendMessage).toHaveBeenCalledTimes(3)
 
-    expect(sendMessage.mock.calls[0]?.[1]).toEqual({ text: 'report\n\nAnnual report' })
+    expect(sendMessage.mock.calls[0]?.[1]).toEqual({ text: 'report\n\nAnnual report', linkPreview: null })
 
     const first = sendMessage.mock.calls[1]?.[1] as { image: Buffer; caption?: string }
     const second = sendMessage.mock.calls[2]?.[1] as { image: Buffer; caption?: string }
@@ -107,7 +112,7 @@ describe('PDF posting', () => {
     await client.send({ ...pdfPost(), caption: undefined })
 
     expect(sendMessage).toHaveBeenCalledTimes(3)
-    expect(sendMessage.mock.calls[0]?.[1]).toEqual({ text: 'report' })
+    expect(sendMessage.mock.calls[0]?.[1]).toEqual({ text: 'report', linkPreview: null })
     for (const call of sendMessage.mock.calls.slice(1)) {
       expect(call[1]).toHaveProperty('image')
       expect(call[1]).not.toHaveProperty('caption')
@@ -120,7 +125,7 @@ describe('PDF posting', () => {
     await client.send({ ...pdfPost(), caption: 'report' })
 
     expect(sendMessage).toHaveBeenCalledTimes(2)
-    expect(sendMessage.mock.calls[0]?.[1]).toEqual({ text: 'report' })
+    expect(sendMessage.mock.calls[0]?.[1]).toEqual({ text: 'report', linkPreview: null })
     expect(sendMessage.mock.calls[1]?.[1]).toHaveProperty('image')
   })
 
@@ -130,7 +135,7 @@ describe('PDF posting', () => {
     await client.send(pdfPost())
 
     expect(sendMessage).toHaveBeenCalledTimes(4)
-    expect(sendMessage.mock.calls[0]?.[1]).toEqual({ text: 'report\n\nAnnual report' })
+    expect(sendMessage.mock.calls[0]?.[1]).toEqual({ text: 'report\n\nAnnual report', linkPreview: null })
     expect(sendMessage.mock.calls[3]?.[1]).toMatchObject({
       text: expect.stringContaining('only the first 2 were posted')
     })

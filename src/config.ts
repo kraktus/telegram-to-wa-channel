@@ -17,16 +17,43 @@ const emptyToUndefined = (value: unknown): unknown =>
 
 const optionalString = z.preprocess(emptyToUndefined, z.string().min(1).optional())
 
+function isTdlibKey(value: string): boolean {
+  const decoded = Buffer.from(value, 'base64')
+  return (
+    decoded.length === 32 &&
+    decoded.toString('base64').replace(/=+$/, '') === value.replace(/=+$/, '')
+  )
+}
+
 const envSchema = z
   .object({
-    TG_BOT_TOKEN: z.string().min(10, 'TG_BOT_TOKEN looks too short'),
-    TG_SOURCE_CHAT_ID: z.string().min(1),
+    // The bot token can be supplied under either name; TG_BOT_TOKEN wins only
+    // when TELEGRAM_BOT_TOKEN is absent.
+    TG_BOT_TOKEN: optionalString,
+    TELEGRAM_BOT_TOKEN: optionalString,
+
+    // TDLib application credentials from https://my.telegram.org
+    TELEGRAM_API_ID: z.coerce.number().int().positive(),
+    TELEGRAM_API_HASH: z.string().min(1),
+    TDLIB_ENCRYPTION_KEY: z
+      .string()
+      .refine(
+        isTdlibKey,
+        'TDLIB_ENCRYPTION_KEY must be a 32-byte base64 key (e.g. openssl rand -base64 32)'
+      ),
+    TDLIB_DATABASE_DIR: z.string().min(1).default('./data/database'),
+    TDLIB_FILES_DIR: z.string().min(1).default('./data/files'),
+    TDLIB_DOWNLOAD_TIMEOUT_MS: z.coerce.number().int().positive().default(600_000),
+
+    // Source channel: numeric only, e.g. -1001234567890.
+    TG_SOURCE_CHAT_ID: z
+      .string()
+      .regex(/^-?\d+$/, 'TG_SOURCE_CHAT_ID must be a numeric channel id (e.g. -1001234567890)'),
     TG_ADMIN_USER_ID: z.preprocess(
       emptyToUndefined,
       z.coerce.number().int().positive().optional()
     ),
-    // On the first run (no stored offset), replay Telegram's pending update
-    // queue instead of skipping to the newest post. Bot API retains ~24h.
+    // First run only: replay what TDLib still holds instead of starting from now.
     TG_BACKFILL: boolFromEnv(false),
 
     WA_CHANNEL_INVITE: optionalString,
@@ -49,7 +76,6 @@ const envSchema = z
     WA_DB_PATH: z.string().min(1).default('./data/relay.db'),
 
     RELAY_EDITS: boolFromEnv(false),
-    MAX_MEDIA_MB: z.coerce.number().positive().default(20),
     // PDFs are posted page-by-page as images; cap the number of pages per post.
     PDF_MAX_PAGES: z.coerce.number().int().min(1).max(200).default(30),
     SEND_DELAY_MS: z.coerce.number().int().min(0).default(1000),
@@ -66,6 +92,13 @@ const envSchema = z
     )
   })
   .superRefine((value, ctx) => {
+    if (!value.TG_BOT_TOKEN && !value.TELEGRAM_BOT_TOKEN) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Set TG_BOT_TOKEN (or TELEGRAM_BOT_TOKEN)',
+        path: ['TG_BOT_TOKEN']
+      })
+    }
     if (!value.WA_CHANNEL_INVITE && !value.WA_CHANNEL_JID) {
       ctx.addIssue({
         code: 'custom',
@@ -74,6 +107,10 @@ const envSchema = z
       })
     }
   })
+  .transform(value => ({
+    ...value,
+    TG_BOT_TOKEN: (value.TELEGRAM_BOT_TOKEN ?? value.TG_BOT_TOKEN) as string
+  }))
 
 export type Config = z.infer<typeof envSchema>
 
@@ -91,7 +128,7 @@ export const DEFAULT_ENV_FILE = path.join(
  */
 export function bootstrapEnv(envFile = process.env.ENV_FILE ?? DEFAULT_ENV_FILE): string {
   const result = dotenv.config({ path: envFile, quiet: true })
-  if (result.error && !process.env.TG_BOT_TOKEN) {
+  if (result.error && !process.env.TG_BOT_TOKEN && !process.env.TELEGRAM_BOT_TOKEN) {
     throw new Error(
       `No config: set ENV_FILE or create ${envFile} (chmod 600), see .env.example`
     )
@@ -111,6 +148,5 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 }
 
 export function resolveLogConsole(value: Config['LOG_CONSOLE']): 'json' | 'pretty' {
-  if (value === 'auto') return process.stdout.isTTY ? 'pretty' : 'json'
-  return value
+  return value === 'auto' ? (process.stdout.isTTY ? 'pretty' : 'json') : value
 }

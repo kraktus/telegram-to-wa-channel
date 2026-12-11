@@ -177,7 +177,7 @@ describe('RelayWorker', () => {
       ...post(),
       kind: 'photo',
       text: undefined,
-      media: { fileId: 'photo-1' },
+      media: { fileId: 1 },
       caption: 'new caption'
     })
 

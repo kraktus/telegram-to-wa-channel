@@ -3,6 +3,9 @@ import { loadConfig } from '../src/config'
 
 const base = {
   TG_BOT_TOKEN: '123456:ABCdef',
+  TELEGRAM_API_ID: '12345',
+  TELEGRAM_API_HASH: '0123456789abcdef',
+  TDLIB_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
   TG_SOURCE_CHAT_ID: '-1004457544765',
   WA_CHANNEL_INVITE: '0029VaAbCdEf',
   WA_PHONE_NUMBER: '33612345678'
@@ -13,7 +16,6 @@ describe('loadConfig', () => {
     const config = loadConfig(base)
     expect(config.WA_AUTH_DIR).toBe('./data/wa-auth')
     expect(config.WA_DB_PATH).toBe('./data/relay.db')
-    expect(config.MAX_MEDIA_MB).toBe(20)
     expect(config.SEND_DELAY_MS).toBe(1000)
     expect(config.PDF_MAX_PAGES).toBe(30)
     expect(config.DRY_RUN).toBe(false)
@@ -55,6 +57,29 @@ describe('loadConfig', () => {
 
   it('rejects a non-numeric admin id', () => {
     expect(() => loadConfig({ ...base, TG_ADMIN_USER_ID: 'alex' })).toThrow(/TG_ADMIN_USER_ID/)
+  })
+
+  it('rejects a non-numeric source chat id', () => {
+    expect(() => loadConfig({ ...base, TG_SOURCE_CHAT_ID: '@channel' })).toThrow(
+      /TG_SOURCE_CHAT_ID/
+    )
+  })
+
+  it('accepts TELEGRAM_BOT_TOKEN as an alias for TG_BOT_TOKEN', () => {
+    const { TG_BOT_TOKEN: _omit, ...withoutBotToken } = base
+    const config = loadConfig({ ...withoutBotToken, TELEGRAM_BOT_TOKEN: '999:alias' } as never)
+    expect(config.TG_BOT_TOKEN).toBe('999:alias')
+  })
+
+  it('requires Telegram API credentials for TDLib', () => {
+    const { TELEGRAM_API_ID: _omit, ...withoutApiId } = base
+    expect(() => loadConfig(withoutApiId as never)).toThrow(/TELEGRAM_API_ID/)
+  })
+
+  it('requires a 32-byte base64 TDLib encryption key', () => {
+    expect(() => loadConfig({ ...base, TDLIB_ENCRYPTION_KEY: 'not-a-key' } as never)).toThrow(
+      /TDLIB_ENCRYPTION_KEY/
+    )
   })
 
   it('treats empty optional values as unset', () => {

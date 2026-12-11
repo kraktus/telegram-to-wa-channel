@@ -36,7 +36,7 @@ describe('WhatsApp Channel attachment fallback', () => {
         text: undefined,
         caption: 'Quarterly report',
         media: {
-          fileId: 'file-1',
+          fileId: 1,
           fileName: 'report.pdf',
           mimeType: 'application/pdf'
         }

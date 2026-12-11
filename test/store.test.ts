@@ -113,13 +113,13 @@ describe('Store', () => {
 
   it('stores offsets in the state table', () => {
     const store = makeStore()
-    expect(store.getState('tg_offset')).toBeUndefined()
-    store.setState('tg_offset', '100')
-    expect(store.getState('tg_offset')).toBe('100')
-    store.setState('tg_offset', '101')
-    expect(store.getState('tg_offset')).toBe('101')
-    store.deleteState('tg_offset')
-    expect(store.getState('tg_offset')).toBeUndefined()
+    expect(store.getState('tg_last_update_at')).toBeUndefined()
+    store.setState('tg_last_update_at', '100')
+    expect(store.getState('tg_last_update_at')).toBe('100')
+    store.setState('tg_last_update_at', '101')
+    expect(store.getState('tg_last_update_at')).toBe('101')
+    store.deleteState('tg_last_update_at')
+    expect(store.getState('tg_last_update_at')).toBeUndefined()
     store.close()
   })
 

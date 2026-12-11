@@ -1,12 +1,15 @@
-import { Bot } from 'grammy'
-import type { Update } from 'grammy/types'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import type { Config } from '../config.js'
 import type { AppLogger } from '../logger.js'
 import type { Store } from '../store/db.js'
-import type { TelegramLogSink } from './log-sink.js'
 import type { NormalizedPost } from '../types.js'
-import { normalizeChannelPost, type TgChannelPost } from './normalize.js'
 import { MediaGroupBuffer } from '../relay/groups.js'
+import { normalizeTdMessage } from './normalize.js'
+import type { TelegramLogSink } from './log-sink.js'
+import type { TdChat, TdClient, TdMessage, TdMessageContent, TdUpdate, TdUser } from './tdlib.js'
+import type { TelegramTransport } from './transport.js'
 
 export interface AdminController {
   requestLogin(): Promise<string>
@@ -16,7 +19,9 @@ export interface AdminController {
 }
 
 export interface TelegramClientOptions {
-  bot: Bot
+  client: TdClient
+  /** Recreate the TDLib client after authorizationStateClosed. */
+  restartClient?: () => TdClient
   config: Config
   store: Store
   logger: AppLogger
@@ -26,15 +31,11 @@ export interface TelegramClientOptions {
 }
 
 const ADMIN_STATE_KEY = 'admin_user_id'
-const OFFSET_STATE_KEY = 'tg_offset'
-const LAST_POLL_STATE_KEY = 'tg_last_poll_at'
-const TELEGRAM_RETENTION_WARNING_MS = 23 * 60 * 60 * 1000
-const ALLOWED_UPDATES: ReadonlyArray<Exclude<keyof Update, 'update_id'>> = [
-  'channel_post',
-  'edited_channel_post',
-  'message'
-]
-const BACKFILL_BATCH = 100
+const ADMIN_CHAT_STATE_KEY = 'admin_chat_id'
+const LAST_UPDATE_STATE_KEY = 'tg_last_update_at'
+const TDL_CHAT_STATE_KEY = 'tdl_chat_id'
+const MESSAGE_CACHE_LIMIT = 1000
+const LOGIN_ATTEMPTS = 5
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise(resolve => {
@@ -55,51 +56,80 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-export class TelegramClient {
-  readonly bot: Bot
+function textOf(content: TdMessageContent): string | undefined {
+  return content._ === 'messageText' ? content.text.text : undefined
+}
+
+/**
+ * Owns the single TDLib bot client: channel ingestion, admin commands, and the
+ * admin transport (pairing codes, QR photos, log digests).
+ */
+export class TelegramClient implements TelegramTransport {
+  client: TdClient
+  private readonly restartClient?: () => TdClient
   private readonly config: Config
   private readonly store: Store
   private readonly logger: AppLogger
   private readonly sink?: TelegramLogSink
   private readonly controller: AdminController
   private readonly onAdminKnown?: (userId: number) => void
-  private adminUserId: number | undefined
-  private lastHandledUpdateId = 0
   private readonly mediaGroups: MediaGroupBuffer
 
+  private readonly sourceChatId: number
+  private sourceChatTitle?: string
+  private botUserId?: number
+  private botUsername?: string
+  private adminUserId: number | undefined
+  private adminChat?: number
+  private ready = false
+  private authorizationState = 'unknown'
+  private connectionState = 'unknown'
+  private readonly privateChats = new Set<number>()
+  private readonly messageCache = new Map<string, TdMessage>()
+  private updateChain: Promise<void> = Promise.resolve()
+  private restarting = false
+  private stopping = false
+
   constructor(options: TelegramClientOptions) {
+    this.client = options.client
+    this.restartClient = options.restartClient
     this.config = options.config
     this.store = options.store
     this.logger = options.logger
     this.sink = options.sink
     this.controller = options.controller
     this.onAdminKnown = options.onAdminKnown
+    this.sourceChatId = Number(options.config.TG_SOURCE_CHAT_ID)
 
-    const configured = options.config.TG_ADMIN_USER_ID
-    const stored = options.store.getState(ADMIN_STATE_KEY)
-    const storedId = stored ? Number(stored) : undefined
+    const configuredAdmin = options.config.TG_ADMIN_USER_ID
+    const storedAdmin = options.store.getState(ADMIN_STATE_KEY)
+    const storedAdminId = storedAdmin ? Number(storedAdmin) : undefined
     this.adminUserId =
-      configured ??
-      (typeof storedId === 'number' && Number.isInteger(storedId) && storedId > 0
-        ? storedId
+      configuredAdmin ??
+      (typeof storedAdminId === 'number' && Number.isInteger(storedAdminId) && storedAdminId > 0
+        ? storedAdminId
         : undefined)
 
-    this.bot = options.bot
+    const storedChat = options.store.getState(ADMIN_CHAT_STATE_KEY)
+    const storedChatId = storedChat ? Number(storedChat) : undefined
+    if (typeof storedChatId === 'number' && Number.isInteger(storedChatId) && storedChatId > 0) {
+      this.adminChat = storedChatId
+    }
 
     this.mediaGroups = new MediaGroupBuffer({
       logger: this.logger,
       onFlush: posts => {
         for (const post of posts) this.enqueue(post)
-        this.persistOffsetIfSafe()
       }
     })
 
-    this.registerCommands()
-    this.bot.on('channel_post', ctx =>
-      this.handleChannelPost(ctx.channelPost as unknown as TgChannelPost)
-    )
-    this.bot.on('edited_channel_post', ctx =>
-      this.handleChannelPost(ctx.editedChannelPost as unknown as TgChannelPost, true)
+    this.attachClient(this.client)
+  }
+
+  private attachClient(client: TdClient): void {
+    client.on('update', update => this.queueUpdate(update))
+    client.on('error', error =>
+      this.logger.error({ reason: errorMessage(error) }, 'tdlib client error')
     )
   }
 
@@ -111,143 +141,367 @@ export class TelegramClient {
     return userId !== undefined && this.adminUserId === userId
   }
 
-  private registerCommands(): void {
-    this.bot.use(async (ctx, next) => {
-      const text = ctx.message?.text
-      if (!text?.startsWith('/')) return next()
-      if (ctx.chat?.type !== 'private') return
-      if (this.adminUserId === undefined) return next()
-      if (!this.isAdmin(ctx.from?.id)) return
-      this.sink?.resume()
-      return next()
+  statusLine(): string {
+    const state = this.ready ? 'ready' : 'degraded'
+    const who = this.botUsername ? ` as @${this.botUsername}` : ''
+    return `TDLib: ${state}${who} (connection ${this.connectionState}, auth ${this.authorizationState})`
+  }
+
+  async start(signal: AbortSignal): Promise<void> {
+    this.stopping = false
+    await this.loginWithRetry(signal)
+
+    const me = await this.client.invoke<TdUser>({ _: 'getMe' })
+    this.botUserId = me.id
+    this.botUsername = me.username
+    await this.resolveSourceChat()
+
+    this.ready = true
+    this.logger.info(
+      {
+        bot: me.username,
+        botId: me.id,
+        sourceChatId: this.sourceChatId,
+        sourceTitle: this.sourceChatTitle
+      },
+      'telegram TDLib client ready'
+    )
+
+    if (signal.aborted) {
+      await this.stop()
+      return
+    }
+
+    await new Promise<void>(resolve => {
+      if (signal.aborted) return resolve()
+      signal.addEventListener('abort', () => resolve(), { once: true })
     })
 
-    this.bot.command('start', async ctx => {
-      if (this.adminUserId === undefined && ctx.from) {
-        this.adminUserId = ctx.from.id
-        this.store.setState(ADMIN_STATE_KEY, String(this.adminUserId))
-        this.logger.info({ userId: this.adminUserId }, 'admin user registered')
-        this.onAdminKnown?.(this.adminUserId)
+    this.mediaGroups.flushAll()
+    await this.updateChain
+    await this.stop()
+    this.logger.info('telegram TDLib client stopped')
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true
+    this.ready = false
+    try {
+      await this.client.close()
+    } catch {
+      // Closing an already closed client is harmless.
+    }
+  }
+
+  private async restart(): Promise<void> {
+    if (this.stopping || this.restarting || !this.restartClient) return
+    this.restarting = true
+    this.ready = false
+    try {
+      await this.client.close().catch(() => {})
+      const next = this.restartClient()
+      this.client = next
+      this.attachClient(next)
+      await next.loginAsBot(this.config.TG_BOT_TOKEN)
+      const me = await next.invoke<TdUser>({ _: 'getMe' })
+      this.botUserId = me.id
+      this.botUsername = me.username
+      await this.resolveSourceChat()
+      this.ready = true
+      this.logger.info({ bot: me.username }, 'TDLib client reconnected')
+    } catch (error) {
+      this.logger.error({ reason: errorMessage(error) }, 'TDLib client reconnection failed')
+    } finally {
+      this.restarting = false
+    }
+  }
+
+  private async loginWithRetry(signal: AbortSignal): Promise<void> {
+    let lastError: unknown
+    for (let attempt = 0; attempt < LOGIN_ATTEMPTS; attempt += 1) {
+      if (signal.aborted) throw new Error('aborted before TDLib login')
+      try {
+        await this.client.loginAsBot(this.config.TG_BOT_TOKEN)
+        return
+      } catch (error) {
+        lastError = error
+        this.logger.error(
+          { attempt: attempt + 1, reason: errorMessage(error) },
+          'TDLib bot login failed'
+        )
+        if (attempt + 1 < LOGIN_ATTEMPTS) {
+          await sleep(Math.min(30_000, 2000 * 2 ** attempt), signal)
+        }
       }
-      this.sink?.resume()
-      await ctx.reply(
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError))
+  }
+
+  private async resolveSourceChat(): Promise<void> {
+    const chat = await this.client.invoke<TdChat>({
+      _: 'getChat',
+      chat_id: this.sourceChatId
+    })
+    this.sourceChatTitle = chat.title
+    this.store.setState(TDL_CHAT_STATE_KEY, String(chat.id))
+  }
+
+  private queueUpdate(update: TdUpdate): void {
+    // Download progress is noisy and irrelevant to the relay.
+    if (update._ === 'updateFile') return
+    this.updateChain = this.updateChain
+      .then(() => this.handleUpdate(update))
+      .catch(error =>
+        this.logger.error({ update: update._, reason: errorMessage(error) }, 'telegram update failed')
+      )
+  }
+
+  private async handleUpdate(update: TdUpdate): Promise<void> {
+    switch (update._) {
+      case 'updateNewMessage': {
+        const message = update.message as TdMessage | undefined
+        if (message) await this.handleNewMessage(message)
+        break
+      }
+      case 'updateMessageContent': {
+        await this.handleContentUpdate(
+          update.chat_id as number,
+          update.message_id as number,
+          update.new_content as TdMessageContent
+        )
+        break
+      }
+      case 'updateNewChat': {
+        const chat = update.chat as TdChat | undefined
+        if (chat?.type?._ === 'chatTypePrivate') this.privateChats.add(chat.id)
+        break
+      }
+      case 'updateAuthorizationState': {
+        const state = update.authorization_state as { _?: string } | undefined
+        this.authorizationState = state?._ ?? 'unknown'
+        if (state?._ === 'authorizationStateReady') {
+          this.ready = true
+        } else if (state?._ === 'authorizationStateClosed') {
+          this.ready = false
+          this.logger.error('TDLib authorization closed; reconnecting')
+          void this.restart()
+        }
+        break
+      }
+      case 'updateConnectionState': {
+        const state = update.state as { _?: string } | undefined
+        this.connectionState =
+          state?._ === 'connectionStateReady' ? 'ready' : (state?._ ?? 'unknown')
+        if (state?._ !== 'connectionStateReady') {
+          this.logger.warn({ state: state?._ }, 'TDLib connection is not ready')
+        }
+        break
+      }
+      default:
+        break
+    }
+  }
+
+  private async handleNewMessage(message: TdMessage): Promise<void> {
+    this.store.setState(LAST_UPDATE_STATE_KEY, String(Date.now()))
+    if (message.is_outgoing) return
+
+    if (message.is_channel_post) {
+      if (message.chat_id !== this.sourceChatId) return
+      this.cacheMessage(message)
+      const normalized = normalizeTdMessage(message)
+      if (!normalized) {
+        this.logger.warn({ messageId: message.id }, 'channel post could not be normalized')
+        return
+      }
+      if (this.mediaGroups.add(normalized)) return
+      this.enqueue(normalized)
+      return
+    }
+
+    await this.handlePrivateMessage(message)
+  }
+
+  private async handlePrivateMessage(message: TdMessage): Promise<void> {
+    const sender = message.sender_id
+    if (!sender || sender._ !== 'messageSenderUser') return
+    const userId = sender.user_id
+    if (userId === this.botUserId) return
+
+    const text = textOf(message.content)
+    if (!text?.trim().startsWith('/')) return
+    if (!(await this.isPrivateChat(message.chat_id))) return
+
+    const trimmed = text.trim()
+    const isStart = /^\/start(?:@\w+)?(?:\s|$)/.test(trimmed)
+    if (!this.isAdmin(userId) && !(this.adminUserId === undefined && isStart)) return
+    if (this.isAdmin(userId)) this.sink?.resume()
+
+    await this.handleCommand(message.chat_id, userId, trimmed)
+  }
+
+  private async isPrivateChat(chatId: number): Promise<boolean> {
+    if (this.privateChats.has(chatId)) return true
+    // TDLib private chat ids are positive; groups and channels are negative.
+    if (chatId > 0) return true
+    try {
+      const chat = await this.client.invoke<TdChat>({ _: 'getChat', chat_id: chatId })
+      return chat.type?._ === 'chatTypePrivate'
+    } catch {
+      return false
+    }
+  }
+
+  private async handleCommand(chatId: number, userId: number, text: string): Promise<void> {
+    const match = /^\/([A-Za-z0-9_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(text)
+    if (!match) return
+    const name = match[1]!.toLowerCase()
+    const args = (match[2] ?? '').trim()
+
+    const reply = async (body: string): Promise<void> => {
+      try {
+        await this.sendText(chatId, body)
+      } catch (error) {
+        this.logger.warn({ reason: errorMessage(error) }, 'could not reply to admin command')
+      }
+    }
+
+    if (name === 'start') {
+      if (this.adminUserId === undefined) {
+        this.adminUserId = userId
+        this.store.setState(ADMIN_STATE_KEY, String(userId))
+        this.logger.info({ userId }, 'admin user registered')
+        this.onAdminKnown?.(userId)
+      }
+      this.adminChat = chatId
+      this.store.setState(ADMIN_CHAT_STATE_KEY, String(chatId))
+      await reply(
         'Relay bot online.\n' +
           'Commands: /login (pairing code), /qr (scan a QR), /status, /logs [n], ' +
           '/debug on|off, /logout'
       )
-    })
+      return
+    }
 
-    this.bot.command('login', async ctx => {
+    if (!this.isAdmin(userId)) return
+
+    try {
+      switch (name) {
+        case 'login': {
+          const message =
+            args.toLowerCase() === 'qr'
+              ? await this.controller.requestQr()
+              : await this.controller.requestLogin()
+          await reply(message)
+          return
+        }
+        case 'qr':
+          await reply(await this.controller.requestQr())
+          return
+        case 'status':
+          await reply(await this.controller.status())
+          return
+        case 'logs': {
+          const requested = Number(args || '20')
+          const count = Number.isFinite(requested) ? requested : 20
+          const lines = this.sink?.recent(count) ?? ['(log sink not attached)']
+          await reply(lines.join('\n').slice(0, 3900))
+          return
+        }
+        case 'debug': {
+          const mode = args.toLowerCase()
+          if (mode === 'on') {
+            this.logger.level = 'debug'
+            await reply('Debug logging enabled.')
+          } else if (mode === 'off') {
+            this.logger.level = this.config.LOG_LEVEL
+            await reply(`Debug logging disabled (level ${this.config.LOG_LEVEL}).`)
+          } else {
+            await reply('Usage: /debug on|off')
+          }
+          return
+        }
+        case 'logout': {
+          if (args.toLowerCase() !== 'confirm') {
+            await reply('This unlinks the WhatsApp device. Send `/logout confirm` to proceed.')
+            return
+          }
+          await reply(await this.controller.logout())
+          return
+        }
+        default:
+          return
+      }
+    } catch (error) {
+      await reply(`${name} failed: ${errorMessage(error)}`)
+    }
+  }
+
+  private cacheMessage(message: TdMessage): void {
+    const key = `${message.chat_id}:${message.id}`
+    this.messageCache.delete(key)
+    this.messageCache.set(key, message)
+    while (this.messageCache.size > MESSAGE_CACHE_LIMIT) {
+      const oldest = this.messageCache.keys().next().value
+      if (oldest === undefined) break
+      this.messageCache.delete(oldest)
+    }
+  }
+
+  private async handleContentUpdate(
+    chatId: number,
+    messageId: number,
+    content: TdMessageContent
+  ): Promise<void> {
+    if (chatId !== this.sourceChatId) return
+
+    const key = `${chatId}:${messageId}`
+    let message = this.messageCache.get(key)
+    if (!message) {
       try {
-        const message =
-          ctx.match?.trim().toLowerCase() === 'qr'
-            ? await this.controller.requestQr()
-            : await this.controller.requestLogin()
-        await ctx.reply(message)
+        message = await this.client.invoke<TdMessage>({
+          _: 'getMessage',
+          chat_id: chatId,
+          message_id: messageId
+        })
       } catch (error) {
-        await ctx.reply(`Login failed: ${errorMessage(error)}`)
-      }
-    })
-
-    this.bot.command('qr', async ctx => {
-      try {
-        await ctx.reply(await this.controller.requestQr())
-      } catch (error) {
-        await ctx.reply(`QR login failed: ${errorMessage(error)}`)
-      }
-    })
-
-    this.bot.command('status', async ctx => {
-      try {
-        await ctx.reply(await this.controller.status())
-      } catch (error) {
-        await ctx.reply(`Status failed: ${errorMessage(error)}`)
-      }
-    })
-
-    this.bot.command('logs', async ctx => {
-      const requested = Number(ctx.match?.trim() || '20')
-      const count = Number.isFinite(requested) ? requested : 20
-      const lines = this.sink?.recent(count) ?? ['(log sink not attached)']
-      await ctx.reply(lines.join('\n').slice(0, 3900))
-    })
-
-    this.bot.command('debug', async ctx => {
-      const mode = ctx.match?.trim().toLowerCase()
-      if (mode === 'on') {
-        this.logger.level = 'debug'
-        await ctx.reply('Debug logging enabled.')
-      } else if (mode === 'off') {
-        this.logger.level = this.config.LOG_LEVEL
-        await ctx.reply(`Debug logging disabled (level ${this.config.LOG_LEVEL}).`)
-      } else {
-        await ctx.reply('Usage: /debug on|off')
-      }
-    })
-
-    this.bot.command('logout', async ctx => {
-      if (ctx.match?.trim().toLowerCase() !== 'confirm') {
-        await ctx.reply('This unlinks the WhatsApp device. Send `/logout confirm` to proceed.')
+        this.logger.warn(
+          { messageId, reason: errorMessage(error) },
+          'edited post could not be fetched'
+        )
         return
       }
-      try {
-        await ctx.reply(await this.controller.logout())
-      } catch (error) {
-        await ctx.reply(`Logout failed: ${errorMessage(error)}`)
-      }
-    })
-  }
-
-  private matchesSourceChat(chat: { id: number; username?: string }): boolean {
-    const expected = this.config.TG_SOURCE_CHAT_ID
-    if (expected.startsWith('@')) {
-      return chat.username?.toLowerCase() === expected.slice(1).toLowerCase()
-    }
-    return String(chat.id) === expected
-  }
-
-  private handleChannelPost(post: TgChannelPost, edited = false): void {
-    if (!this.matchesSourceChat(post.chat)) {
-      this.logger.debug({ chatId: post.chat.id }, 'ignoring post from another chat')
-      return
     }
 
-    const normalized = normalizeChannelPost(post)
+    const updated: TdMessage = { ...message, content }
+    this.cacheMessage(updated)
+    this.store.setState(LAST_UPDATE_STATE_KEY, String(Date.now()))
+
+    const normalized = normalizeTdMessage(updated)
     if (!normalized) {
-      this.logger.warn({ messageId: post.message_id }, 'post could not be normalized')
+      this.logger.warn({ messageId }, 'edited post could not be normalized')
       return
     }
-
-    if (edited) {
-      this.enqueueEdit(post, normalized)
+    if (!this.config.RELAY_EDITS) {
+      this.logger.debug({ messageId }, 'edited post ignored because RELAY_EDITS is off')
       return
     }
-
-    if (this.mediaGroups.add(normalized)) return
-    this.enqueue(normalized)
+    this.enqueueEdit(normalized)
   }
 
-  private enqueueEdit(post: TgChannelPost, normalized: NormalizedPost): void {
-    if (!this.config.RELAY_EDITS) {
-      this.logger.debug(
-        { messageId: post.message_id },
-        'edited post ignored because RELAY_EDITS is off'
-      )
-      return
-    }
-
-    const result = this.store.enqueueEdit(normalized)
+  private enqueueEdit(post: NormalizedPost): void {
+    const result = this.store.enqueueEdit(post)
     if (result === 'no-original') {
       this.logger.warn(
-        { messageId: post.message_id },
+        { messageId: post.sourceMessageId },
         'edited post has no relayed original; ignoring'
       )
       return
     }
-    this.logger.info({ messageId: post.message_id, result }, 'edited post queued')
+    this.logger.info({ messageId: post.sourceMessageId, result }, 'edited post queued')
   }
 
-  private enqueue(post: NonNullable<ReturnType<typeof normalizeChannelPost>>): void {
+  private enqueue(post: NormalizedPost): void {
     const added = this.store.enqueue(post)
     this.logger.debug(
       {
@@ -259,200 +513,75 @@ export class TelegramClient {
     )
   }
 
-  async start(signal: AbortSignal): Promise<void> {
-    await this.bot.init()
-    this.logger.info(
-      { bot: this.bot.botInfo.username, source: this.config.TG_SOURCE_CHAT_ID },
-      'telegram polling started'
-    )
-
-    const rawOffset = this.store.getState(OFFSET_STATE_KEY)
-    const parsedOffset = rawOffset !== undefined ? Number(rawOffset) : undefined
-    const storedOffset =
-      parsedOffset !== undefined && Number.isInteger(parsedOffset) && parsedOffset > 0
-        ? parsedOffset
-        : undefined
-    let offset = storedOffset
-
-    // Keep the persistable cursor in sync with what was already confirmed, so a
-    // shutdown before the first new update cannot rewrite tg_offset as 1.
-    if (storedOffset !== undefined) this.lastHandledUpdateId = storedOffset - 1
-
-    const rawLastPoll = this.store.getState(LAST_POLL_STATE_KEY)
-    const lastPollAt = rawLastPoll !== undefined ? Number(rawLastPoll) : undefined
-    if (lastPollAt !== undefined && Number.isFinite(lastPollAt)) {
-      const downtimeMs = Date.now() - lastPollAt
-      this.logger.info(
-        {
-          offset: storedOffset ?? 'none',
-          lastPollAt: new Date(lastPollAt).toISOString(),
-          downtimeMs
-        },
-        'resuming Telegram polling'
-      )
-      if (downtimeMs > TELEGRAM_RETENTION_WARNING_MS) {
-        this.logger.warn(
-          { downtimeHours: Math.round(downtimeMs / 3_600_000) },
-          'relay was offline for more than ~23h; Telegram drops undelivered updates ' +
-            'after about 24h, so older posts cannot be relayed'
-        )
+  async sendText(chatId: number, text: string): Promise<number> {
+    const message = await this.client.invoke<TdMessage>({
+      _: 'sendMessage',
+      chat_id: chatId,
+      input_message_content: {
+        _: 'inputMessageText',
+        text: { _: 'formattedText', text, entities: [] },
+        disable_web_page_preview: true,
+        clear_draft: false
       }
-    }
-
-    if (storedOffset === undefined) {
-      if (this.config.TG_BACKFILL) {
-        this.logger.info(
-          'TG_BACKFILL enabled: replaying updates still queued with Telegram (the Bot API keeps ~24h)'
-        )
-        offset = await this.drainBacklog(signal)
-      } else {
-        // First run: start from "now" instead of replaying whatever Telegram
-        // still has queued (up to 24h of old channel posts).
-        try {
-          const latest = await this.bot.api.getUpdates({
-            offset: -1,
-            limit: 1,
-            timeout: 0,
-            allowed_updates: ALLOWED_UPDATES
-          })
-          const last = latest.at(-1)
-          if (last) {
-            this.lastHandledUpdateId = last.update_id
-            this.persistOffsetIfSafe()
-            offset = last.update_id + 1
-            this.logger.info(
-              { skippedThrough: last.update_id },
-              'starting from the latest Telegram update'
-            )
-          }
-        } catch (error) {
-          this.logger.warn(
-            { reason: errorMessage(error) },
-            'could not determine the latest Telegram update; continuing from the queue'
-          )
-        }
-      }
-    }
-
-    while (!signal.aborted) {
-      try {
-        const updates = await this.bot.api.getUpdates(
-          {
-            offset,
-            timeout: 30,
-            allowed_updates: ALLOWED_UPDATES
-          },
-          signal as unknown as Parameters<typeof this.bot.api.getUpdates>[1]
-        )
-
-        this.store.setState(LAST_POLL_STATE_KEY, String(Date.now()))
-        if (updates.length > 0) {
-          this.logger.debug(
-            {
-              updates: updates.length,
-              firstUpdateId: updates[0]?.update_id,
-              lastUpdateId: updates[updates.length - 1]?.update_id
-            },
-            'Telegram updates received'
-          )
-        }
-
-        for (const update of updates as Update[]) {
-          try {
-            await this.bot.handleUpdate(update)
-          } catch (error) {
-            this.logger.error({ updateId: update.update_id, reason: errorMessage(error) }, 'update failed')
-          }
-          offset = update.update_id + 1
-          this.lastHandledUpdateId = update.update_id
-          this.persistOffsetIfSafe()
-        }
-      } catch (error) {
-        if (signal.aborted) break
-        const message = errorMessage(error)
-        if (message.includes('409') || message.includes('Conflict')) {
-          this.logger.error('another bot instance is polling; backing off')
-          await sleep(5000, signal)
-          continue
-        }
-        this.logger.error({ reason: message }, 'telegram polling error')
-        await sleep(2000, signal)
-      }
-    }
-
-    this.mediaGroups.flushAll()
-    this.persistOffsetIfSafe()
-    this.logger.info('telegram polling stopped')
+    })
+    return message.id
   }
 
-  /**
-   * Replays every update Telegram still holds for the bot, oldest first. The
-   * Bot API drops an update once a later `getUpdates` offset confirms it, so
-   * this only works on a fresh offset and covers roughly the last 24 hours.
-   * Updates are handled in batches of 100 until the queue is empty.
-   */
-  private async drainBacklog(signal: AbortSignal): Promise<number | undefined> {
-    let offset: number | undefined
-    let handled = 0
-
-    while (!signal.aborted) {
-      let updates: Update[]
-      try {
-        updates = (await this.bot.api.getUpdates(
-          {
-            offset,
-            limit: BACKFILL_BATCH,
-            timeout: 0,
-            allowed_updates: ALLOWED_UPDATES
-          },
-          signal as unknown as Parameters<typeof this.bot.api.getUpdates>[1]
-        )) as Update[]
-      } catch (error) {
-        if (signal.aborted) break
-        this.logger.warn(
-          { reason: errorMessage(error), replayed: handled },
-          'backfill stopped early; continuing from the current queue position'
-        )
-        break
-      }
-
-      if (updates.length === 0) break
-
-      for (const update of updates) {
-        if (signal.aborted) break
-        try {
-          await this.bot.handleUpdate(update)
-        } catch (error) {
-          this.logger.error(
-            { updateId: update.update_id, reason: errorMessage(error) },
-            'backfill update failed'
-          )
+  async sendPhoto(chatId: number, png: Buffer, caption: string, fileName = 'photo.png'): Promise<number> {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'relay-photo-'))
+    const filePath = path.join(directory, fileName)
+    await fs.writeFile(filePath, png)
+    try {
+      const message = await this.client.invoke<TdMessage>({
+        _: 'sendMessage',
+        chat_id: chatId,
+        input_message_content: {
+          _: 'inputMessagePhoto',
+          photo: { _: 'inputFileLocal', path: filePath },
+          thumbnail: null,
+          added_sticker_file_ids: [],
+          width: 720,
+          height: 720,
+          caption: { _: 'formattedText', text: caption, entities: [] },
+          show_caption_above_media: false,
+          has_spoiler: false,
+          self_destruct_type: null
         }
-        offset = update.update_id + 1
-        this.lastHandledUpdateId = update.update_id
-        this.persistOffsetIfSafe()
-        handled += 1
-      }
-
-      this.logger.info({ batch: updates.length, total: handled }, 'backfill batch processed')
-      if (updates.length < BACKFILL_BATCH) break
+      })
+      return message.id
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true })
     }
-
-    if (handled > 0) this.logger.info({ updates: handled }, 'backfill complete')
-    return offset
   }
 
-  /**
-   * Never persist an offset past an album that is still buffered in memory;
-   * otherwise a crash during the debounce window would lose those items.
-   */
-  private persistOffsetIfSafe(): void {
-    if (this.mediaGroups.pendingCount() > 0) return
-    if (this.lastHandledUpdateId <= 0) return
-    const next = this.lastHandledUpdateId + 1
-    const current = this.store.getState(OFFSET_STATE_KEY)
-    if (current === String(next)) return
-    this.store.setState(OFFSET_STATE_KEY, String(next))
+  async deleteMessages(chatId: number, messageIds: number[]): Promise<void> {
+    if (messageIds.length === 0) return
+    await this.client.invoke({
+      _: 'deleteMessages',
+      chat_id: chatId,
+      message_ids: messageIds,
+      revoke: true
+    })
+  }
+
+  async adminChatId(): Promise<number> {
+    if (this.adminChat !== undefined) return this.adminChat
+    const userId = this.getAdminUserId()
+    if (!userId) {
+      throw new Error('admin user id unknown; send /start to the bot first')
+    }
+    const chat = await this.client.invoke<TdChat>({
+      _: 'createPrivateChat',
+      user_id: userId,
+      force: true
+    })
+    this.adminChat = chat.id
+    this.store.setState(ADMIN_CHAT_STATE_KEY, String(chat.id))
+    return chat.id
+  }
+
+  async sendTextToAdmin(text: string): Promise<void> {
+    const chatId = await this.adminChatId()
+    await this.sendText(chatId, text)
   }
 }
-

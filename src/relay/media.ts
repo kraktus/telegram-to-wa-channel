@@ -3,9 +3,11 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileTypeFromBuffer } from 'file-type'
-import type { Api } from 'grammy'
 import { PermanentError } from '../errors.js'
 import type { AppLogger } from '../logger.js'
+import type { MediaHandle, NormalizedPost } from '../types.js'
+import type { TdClient, TdFile, TdMessage } from '../telegram/tdlib.js'
+import { fileFromContent } from '../telegram/normalize.js'
 
 let ffmpegChecked = false
 let ffmpegPresent = false
@@ -23,54 +25,96 @@ export function hasFfmpeg(): boolean {
   return ffmpegPresent
 }
 
-/** Download a Telegram file, refusing anything above maxBytes. */
-export async function downloadTelegramFile(
-  api: Api,
-  botToken: string,
-  fileId: string,
-  maxBytes: number,
-  logger: AppLogger
-): Promise<Buffer> {
-  let file: Awaited<ReturnType<Api['getFile']>>
-  try {
-    file = await api.getFile(fileId)
-  } catch (error) {
-    const code = (error as { error_code?: number }).error_code
-    if (code === 400 || code === 404) {
-      throw new PermanentError(`Telegram cannot provide this file (HTTP ${code})`)
-    }
-    throw error
-  }
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
-  if (typeof file.file_size === 'number' && file.file_size > maxBytes) {
-    throw new PermanentError(
-      `media too large (${Math.round(file.file_size / 1024 / 1024)} MB > ${Math.round(maxBytes / 1024 / 1024)} MB)`
+async function fetchFile(client: TdClient, fileId: number, timeoutMs: number): Promise<TdFile> {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`TDLib download timed out after ${timeoutMs}ms`)),
+      timeoutMs
     )
-  }
-  if (!file.file_path) {
-    throw new PermanentError('Telegram did not return a file_path')
-  }
+  })
 
-  const url = `https://api.telegram.org/file/bot${botToken}/${file.file_path}`
-  const response = await fetch(url)
-  if (!response.ok) {
-    if (response.status === 400 || response.status === 404) {
-      throw new PermanentError(`Telegram file download failed with HTTP ${response.status}`)
+  try {
+    return await Promise.race([
+      client.invoke<TdFile>({
+        _: 'downloadFile',
+        file_id: fileId,
+        priority: 32,
+        offset: 0,
+        limit: 0,
+        synchronous: true
+      }),
+      timeout
+    ])
+  } catch (error) {
+    void client
+      .invoke({ _: 'cancelDownloadFile', file_id: fileId, only_if_pending: true })
+      .catch(() => {})
+    throw error
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+async function resolveFileFromMessage(
+  client: TdClient,
+  post: NormalizedPost
+): Promise<TdFile | undefined> {
+  const chatId = Number(post.sourceChatId)
+  if (!Number.isFinite(chatId)) return undefined
+  try {
+    const message = await client.invoke<TdMessage>({
+      _: 'getMessage',
+      chat_id: chatId,
+      message_id: post.sourceMessageId
+    })
+    return fileFromContent(message.content)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Download a post's media through TDLib. File ids live in the TDLib database,
+ * so a stale id falls back to re-reading the source message and retrying.
+ * No relay-side size cap: WhatsApp enforces its own media limits.
+ */
+export async function downloadTdMedia(
+  client: TdClient,
+  post: NormalizedPost,
+  timeoutMs: number,
+  logger: AppLogger
+): Promise<MediaHandle> {
+  const media = post.media
+  if (!media) throw new PermanentError('post has no media')
+
+  let file: TdFile
+  try {
+    file = await fetchFile(client, media.fileId, timeoutMs)
+  } catch (error) {
+    const fallback = await resolveFileFromMessage(client, post)
+    if (!fallback) {
+      throw new Error(`TDLib could not download file ${media.fileId}: ${errorMessage(error)}`)
     }
-    throw new Error(`Telegram file download failed with HTTP ${response.status}`)
+    file = await fetchFile(client, fallback.id, timeoutMs)
   }
 
-  const declared = Number(response.headers.get('content-length') ?? '0')
-  if (declared > maxBytes) {
-    throw new PermanentError(`media too large (${Math.round(declared / 1024 / 1024)} MB)`)
+  const filePath = file.local?.path
+  if (!filePath || file.local?.is_downloading_completed === false) {
+    throw new Error('TDLib did not finish downloading the file')
   }
 
-  const buffer = Buffer.from(await response.arrayBuffer())
-  if (buffer.byteLength > maxBytes) {
-    throw new PermanentError(`media too large (${Math.round(buffer.byteLength / 1024 / 1024)} MB)`)
+  logger.debug({ bytes: file.size, path: filePath }, 'TDLib media downloaded')
+  return {
+    kind: 'file',
+    path: filePath,
+    size: file.size,
+    mime: file.mime_type ?? media.mimeType
   }
-  logger.debug({ bytes: buffer.byteLength }, 'telegram media downloaded')
-  return buffer
 }
 
 export async function detectMime(buffer: Buffer): Promise<string | undefined> {
@@ -78,6 +122,18 @@ export async function detectMime(buffer: Buffer): Promise<string | undefined> {
     return (await fileTypeFromBuffer(buffer))?.mime
   } catch {
     return undefined
+  }
+}
+
+/** Sniff a file's MIME type from its first bytes without reading it whole. */
+export async function detectMimeFromFile(filePath: string): Promise<string | undefined> {
+  const handle = await fs.open(filePath, 'r')
+  try {
+    const buffer = Buffer.alloc(4100)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    return await detectMime(buffer.subarray(0, bytesRead))
+  } finally {
+    await handle.close()
   }
 }
 

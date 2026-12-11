@@ -55,9 +55,9 @@ describe('PDF page rendering', () => {
   })
 
   it('detects PDF documents by MIME or file name', () => {
-    expect(isPdf({ kind: 'document', media: { fileId: '1', mimeType: 'application/pdf' } })).toBe(true)
-    expect(isPdf({ kind: 'document', media: { fileId: '1', fileName: 'Report.PDF' } })).toBe(true)
-    expect(isPdf({ kind: 'document', media: { fileId: '1', fileName: 'notes.txt' } })).toBe(false)
-    expect(isPdf({ kind: 'photo', media: { fileId: '1', mimeType: 'application/pdf' } })).toBe(false)
+    expect(isPdf({ kind: 'document', media: { fileId: 1, mimeType: 'application/pdf' } })).toBe(true)
+    expect(isPdf({ kind: 'document', media: { fileId: 1, fileName: 'Report.PDF' } })).toBe(true)
+    expect(isPdf({ kind: 'document', media: { fileId: 1, fileName: 'notes.txt' } })).toBe(false)
+    expect(isPdf({ kind: 'photo', media: { fileId: 1, mimeType: 'application/pdf' } })).toBe(false)
   })
 })

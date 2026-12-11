@@ -1,228 +1,249 @@
 import type { ContactExtra, NormalizedPost, PostKind, PostMedia } from '../types.js'
-
-/* Minimal structural types for the Bot API channel_post payload. */
-
-interface TgFile {
-  file_id: string
-  file_unique_id?: string
-  file_size?: number
-  file_name?: string
-  mime_type?: string
-}
-
-interface TgPhotoSize extends TgFile {
-  width: number
-  height: number
-}
-
-interface TgForwardOrigin {
-  type: 'user' | 'hidden_user' | 'chat' | 'channel'
-  sender_user?: { first_name?: string; last_name?: string; username?: string }
-  sender_user_name?: string
-  sender_chat?: { title?: string; username?: string }
-  chat?: { title?: string; username?: string }
-  date?: number
-}
-
-export interface TgChannelPost {
-  message_id: number
-  date: number
-  chat: { id: number; type?: string; title?: string; username?: string }
-  text?: string
-  caption?: string
-  media_group_id?: string
-  author_signature?: string
-  forward_origin?: TgForwardOrigin
-  photo?: TgPhotoSize[]
-  video?: TgFile & { duration?: number; width?: number; height?: number }
-  animation?: TgFile & { duration?: number; width?: number; height?: number }
-  document?: TgFile
-  audio?: TgFile & { duration?: number; performer?: string; title?: string }
-  voice?: TgFile & { duration?: number }
-  video_note?: TgFile & { duration?: number; length?: number }
-  sticker?: TgFile & { is_animated?: boolean; is_video?: boolean; emoji?: string }
-  poll?: {
-    question: string
-    options: Array<{ text: string; voter_count?: number }>
-    allows_multiple_answers?: boolean
-    type?: 'regular' | 'quiz'
-    is_closed?: boolean
-  }
-  location?: { latitude: number; longitude: number }
-  venue?: { location: { latitude: number; longitude: number }; title: string; address?: string }
-  contact?: {
-    phone_number: string
-    first_name: string
-    last_name?: string
-    user_id?: number
-  }
-}
+import type {
+  TdContact,
+  TdFile,
+  TdFormattedText,
+  TdMessage,
+  TdMessageContent,
+  TdMessageOrigin,
+  TdPhotoSize,
+  TdPoll
+} from './tdlib.js'
 
 const MAX_POLL_OPTIONS = 12
 
-function mediaFrom(file: TgFile): PostMedia {
+function largestPhoto(sizes: TdPhotoSize[]): TdPhotoSize | undefined {
+  return [...sizes].sort((a, b) => a.width * a.height - b.width * b.height).at(-1)
+}
+
+function mediaFrom(
+  file: TdFile,
+  extra: { fileName?: string; mimeType?: string } = {}
+): PostMedia {
   return {
-    fileId: file.file_id,
-    fileSize: file.file_size,
-    fileName: file.file_name,
-    mimeType: file.mime_type
+    fileId: file.id,
+    fileSize: file.size > 0 ? file.size : undefined,
+    fileName: extra.fileName,
+    mimeType: extra.mimeType ?? file.mime_type
   }
 }
 
-function kindOf(post: TgChannelPost): PostKind {
-  if (post.text !== undefined) return 'text'
-  if (post.photo?.length) return 'photo'
-  if (post.video) return 'video'
-  if (post.animation) return 'animation'
-  if (post.document) return 'document'
-  if (post.audio) return 'audio'
-  if (post.voice) return 'voice'
-  if (post.video_note) return 'video_note'
-  if (post.sticker) return 'sticker'
-  if (post.poll) return 'poll'
-  if (post.venue || post.location) return 'location'
-  if (post.contact) return 'contact'
-  return 'unsupported'
+function kindOf(content: TdMessageContent): PostKind {
+  switch (content._) {
+    case 'messageText':
+      return 'text'
+    case 'messagePhoto':
+      return 'photo'
+    case 'messageVideo':
+      return 'video'
+    case 'messageAnimation':
+      return 'animation'
+    case 'messageDocument':
+      return 'document'
+    case 'messageAudio':
+      return 'audio'
+    case 'messageVoiceNote':
+      return 'voice'
+    case 'messageVideoNote':
+      return 'video_note'
+    case 'messageSticker':
+      return 'sticker'
+    case 'messagePoll':
+      return 'poll'
+    case 'messageLocation':
+    case 'messageVenue':
+      return 'location'
+    case 'messageContact':
+      return 'contact'
+    default:
+      return 'unsupported'
+  }
 }
 
-function mediaOf(post: TgChannelPost, kind: PostKind): PostMedia | undefined {
-  switch (kind) {
-    case 'photo': {
-      const largest = [...(post.photo ?? [])].sort((a, b) => a.width * a.height - b.width * b.height).at(-1)
-      return largest ? mediaFrom(largest) : undefined
-    }
-    case 'video':
-      return post.video ? mediaFrom(post.video) : undefined
-    case 'animation':
-      return post.animation ? mediaFrom(post.animation) : undefined
-    case 'document':
-      return post.document ? mediaFrom(post.document) : undefined
-    case 'audio':
-      return post.audio ? mediaFrom(post.audio) : undefined
-    case 'voice':
-      return post.voice ? mediaFrom(post.voice) : undefined
-    case 'video_note':
-      return post.video_note ? mediaFrom(post.video_note) : undefined
-    case 'sticker':
-      return post.sticker ? mediaFrom(post.sticker) : undefined
+function captionOf(content: TdMessageContent): TdFormattedText | undefined {
+  return 'caption' in content ? (content.caption as TdFormattedText | undefined) : undefined
+}
+
+/** The media file a content variant points at, if any. */
+export function fileFromContent(content: TdMessageContent): TdFile | undefined {
+  switch (content._) {
+    case 'messagePhoto':
+      return largestPhoto(content.photo.sizes)?.photo
+    case 'messageVideo':
+      return content.video.video
+    case 'messageAnimation':
+      return content.animation.animation
+    case 'messageDocument':
+      return content.document.document
+    case 'messageAudio':
+      return content.audio.audio
+    case 'messageVoiceNote':
+      return content.voice_note.voice
+    case 'messageVideoNote':
+      return content.video_note.video
+    case 'messageSticker':
+      return content.sticker.sticker
     default:
       return undefined
   }
 }
 
-function forwardedFrom(post: TgChannelPost): string | undefined {
-  const origin = post.forward_origin
-  if (!origin) return undefined
-
-  switch (origin.type) {
-    case 'channel':
-      return origin.chat?.title ?? origin.chat?.username
-    case 'chat':
-      return origin.sender_chat?.title ?? origin.sender_chat?.username
-    case 'user': {
-      const name = [origin.sender_user?.first_name, origin.sender_user?.last_name]
-        .filter(Boolean)
-        .join(' ')
-      return name || origin.sender_user?.username
+function mediaOf(content: TdMessageContent): PostMedia | undefined {
+  switch (content._) {
+    case 'messagePhoto': {
+      const largest = largestPhoto(content.photo.sizes)
+      return largest ? mediaFrom(largest.photo) : undefined
     }
-    case 'hidden_user':
-      return origin.sender_user_name
+    case 'messageVideo':
+      return mediaFrom(content.video.video, {
+        fileName: content.video.file_name,
+        mimeType: content.video.mime_type
+      })
+    case 'messageAnimation':
+      return mediaFrom(content.animation.animation, {
+        fileName: content.animation.file_name,
+        mimeType: content.animation.mime_type
+      })
+    case 'messageDocument':
+      return mediaFrom(content.document.document, {
+        fileName: content.document.file_name,
+        mimeType: content.document.mime_type
+      })
+    case 'messageAudio':
+      return mediaFrom(content.audio.audio, {
+        fileName: content.audio.file_name,
+        mimeType: content.audio.mime_type
+      })
+    case 'messageVoiceNote':
+      return mediaFrom(content.voice_note.voice, { mimeType: content.voice_note.mime_type })
+    case 'messageVideoNote':
+      return mediaFrom(content.video_note.video, { mimeType: content.video_note.mime_type })
+    case 'messageSticker':
+      return mediaFrom(content.sticker.sticker, { mimeType: content.sticker.mime_type })
+    default:
+      return undefined
   }
 }
 
-function buildVcard(contact: NonNullable<TgChannelPost['contact']>): ContactExtra {
-  const displayName = [contact.first_name, contact.last_name].filter(Boolean).join(' ')
+function forwardedFrom(origin?: TdMessageOrigin): string | undefined {
+  if (!origin) return undefined
+  switch (origin._) {
+    case 'messageOriginHiddenUser':
+      return origin.sender_user_name
+    case 'messageOriginChannel':
+    case 'messageOriginChat':
+      return origin.author_signature
+    case 'messageOriginUser':
+      return undefined
+  }
+}
+
+function buildVcard(contact: TdContact): ContactExtra {
+  const displayName =
+    [contact.first_name, contact.last_name].filter(Boolean).join(' ') || contact.phone_number
   const digits = contact.phone_number.replace(/[^\d]/g, '')
   const phone = contact.phone_number.startsWith('+') ? contact.phone_number : `+${digits}`
-  const vcard = [
-    'BEGIN:VCARD',
-    'VERSION:3.0',
-    `FN:${displayName}`,
-    `TEL;type=CELL;type=VOICE;waid=${digits}:${phone}`,
-    'END:VCARD'
-  ].join('\n')
+  const vcard =
+    contact.vcard?.trim() ||
+    [
+      'BEGIN:VCARD',
+      'VERSION:3.0',
+      `FN:${displayName}`,
+      `TEL;type=CELL;type=VOICE;waid=${digits}:${phone}`,
+      'END:VCARD'
+    ].join('\n')
   return { displayName, vcard }
 }
 
+function pollExtra(poll: TdPoll): NormalizedPost['poll'] | null {
+  const options = poll.options
+    .map(option => option.text.trim())
+    .filter(Boolean)
+    .slice(0, MAX_POLL_OPTIONS)
+  if (options.length < 2) return null
+
+  const multiple =
+    poll.type?._ === 'pollTypeRegular' && Boolean(poll.type.allow_multiple_answers)
+  return {
+    question: poll.question,
+    options,
+    selectableCount: multiple ? options.length : 1
+  }
+}
+
 /**
- * Convert a Telegram channel_post into the relay's normalized shape.
+ * Convert a TDLib `message` into the relay's normalized shape.
  * Returns null for updates that cannot be relayed at all.
  */
-export function normalizeChannelPost(post: TgChannelPost): NormalizedPost | null {
-  const kind = kindOf(post)
-  if (kind === 'unsupported') {
-    return {
-      sourceChatId: String(post.chat.id),
-      sourceMessageId: post.message_id,
-      mediaGroupId: post.media_group_id,
-      kind,
-      date: post.date
-    }
-  }
+export function normalizeTdMessage(message: TdMessage): NormalizedPost | null {
+  const content = message.content
+  const kind = kindOf(content)
 
   const normalized: NormalizedPost = {
-    sourceChatId: String(post.chat.id),
-    sourceMessageId: post.message_id,
-    mediaGroupId: post.media_group_id,
+    sourceChatId: String(message.chat_id),
+    sourceMessageId: message.id,
+    mediaGroupId: message.media_album_id ? String(message.media_album_id) : undefined,
     kind,
-    date: post.date,
-    forwardedFrom: forwardedFrom(post),
-    authorSignature: post.author_signature
+    date: message.date,
+    forwardedFrom: forwardedFrom(message.forward_info?.origin),
+    authorSignature: message.author_signature
   }
 
   if (kind === 'text') {
-    const text = post.text ?? post.caption
-    if (!text) return null
+    const text = content._ === 'messageText' ? content.text.text : undefined
+    if (!text?.trim()) return null
     normalized.text = text
     return normalized
   }
 
-  const mediaKinds: PostKind[] = [
-    'photo',
-    'video',
-    'animation',
-    'document',
-    'audio',
-    'voice',
-    'video_note',
-    'sticker'
-  ]
+  if (kind === 'unsupported') {
+    return normalized
+  }
 
-  if (mediaKinds.includes(kind)) {
-    normalized.media = mediaOf(post, kind)
+  if (
+    kind === 'photo' ||
+    kind === 'video' ||
+    kind === 'animation' ||
+    kind === 'document' ||
+    kind === 'audio' ||
+    kind === 'voice' ||
+    kind === 'video_note' ||
+    kind === 'sticker'
+  ) {
+    normalized.media = mediaOf(content)
     if (!normalized.media) return null
   }
 
-  if (post.caption) normalized.caption = post.caption
+  const caption = captionOf(content)?.text
+  if (caption?.trim()) normalized.caption = caption
 
-  if (kind === 'poll' && post.poll) {
-    const options = post.poll.options
-      .map(option => option.text.trim())
-      .filter(Boolean)
-      .slice(0, MAX_POLL_OPTIONS)
-    if (options.length < 2) return null
-    normalized.poll = {
-      question: post.poll.question,
-      options,
-      selectableCount: post.poll.allows_multiple_answers ? options.length : 1
-    }
+  if (kind === 'poll' && content._ === 'messagePoll') {
+    const poll = pollExtra(content.poll)
+    if (!poll) return null
+    normalized.poll = poll
   }
 
   if (kind === 'location') {
-    const source = post.venue?.location ?? post.location
-    if (!source) return null
-    const venueText = post.venue
-      ? [post.venue.title, post.venue.address].filter(Boolean).join(' — ')
-      : undefined
-    normalized.location = {
-      latitude: source.latitude,
-      longitude: source.longitude,
-      venueText
+    if (content._ === 'messageVenue') {
+      const venue = content.venue
+      normalized.location = {
+        latitude: venue.location.latitude,
+        longitude: venue.location.longitude,
+        venueText: [venue.title, venue.address].filter(Boolean).join(' — ') || undefined
+      }
+    } else if (content._ === 'messageLocation') {
+      normalized.location = {
+        latitude: content.location.latitude,
+        longitude: content.location.longitude
+      }
+    } else {
+      return null
     }
   }
 
-  if (kind === 'contact' && post.contact) {
-    normalized.contact = buildVcard(post.contact)
+  if (kind === 'contact') {
+    if (content._ !== 'messageContact') return null
+    normalized.contact = buildVcard(content.contact)
   }
 
   return normalized

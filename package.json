@@ -23,10 +23,11 @@
     "dotenv": "^18.0.10",
     "drizzle-orm": "1.0.0-rc.6",
     "file-type": "^22.3.0",
-    "grammy": "^1.46.0",
     "mupdf": "^1.28.6",
     "pino": "^10.4.0",
+    "prebuilt-tdlib": "^0.1008071.0",
     "qrcode": "^1.5.4",
+    "tdl": "^8.1.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
