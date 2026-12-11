@@ -3,18 +3,19 @@
 One-way relay from a Telegram channel into a WhatsApp Channel, using
 [Baileys](https://github.com/WhiskeySockets/Baileys) for the WhatsApp side.
 
-- Telegram: grammY long polling, persisted update offset, album buffering.
+- Telegram: TDLib via `tdl` + `prebuilt-tdlib` (bot login), for updates, media, and admin DMs.
 - WhatsApp: Baileys linked device, paired with an 8-character code delivered to the admin's DM.
 - State: SQLite job queue with idempotency, retries, and crash recovery.
 - Logs: stdout **and** the admin's Telegram DM, always.
 
-See `PLAN.md` for the design and rationale.
+See `PLAN-TDL.md` for the TDLib migration design and `PLAN.md` for the original rationale.
 
 ## Requirements
 
 - Node.js 20+
 - pnpm 10+ (`corepack enable`)
 - `ffmpeg` on the host for Telegram voice notes (other media works without it)
+- Telegram `api_id` / `api_hash` from <https://my.telegram.org> (TDLib needs them)
 - PDF pages are rendered with the bundled MuPDF WASM npm package — no system `poppler` needed
 
 ## Setup
@@ -22,10 +23,17 @@ See `PLAN.md` for the design and rationale.
 ### 1. Telegram
 
 1. Create the bot with [@BotFather](https://t.me/BotFather) and copy the token.
-2. Add the bot as an **administrator** of the source channel — bots only receive
-   `channel_post` updates for channels they administer.
-3. Open the bot's DM and press **Start** (required before the bot can message you).
-4. Get your numeric user id with [@userinfobot](https://t.me/userinfobot), or leave it out
+2. Add the bot as an **administrator** of the source channel — bots only receive channel
+   posts for channels they administer, and they cannot read posts from before they were added.
+3. Create an app at <https://my.telegram.org> → **API development tools** and copy
+   `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`.
+4. Set `TG_SOURCE_CHAT_ID` to the channel's **numeric** id (e.g. `-1001234567890`).
+   `@username` values are rejected.
+5. Generate a `TDLIB_ENCRYPTION_KEY` with `openssl rand -base64 32` and keep it with the
+   other secrets. It must be a 32-byte base64 key; TDLib stores its session in
+   `TDLIB_DATABASE_DIR` (`700`).
+6. Open the bot's DM and press **Start** (required before the bot can message you).
+7. Get your numeric user id with [@userinfobot](https://t.me/userinfobot), or leave it out
    and the first `/start` will capture it (whoever sends it first becomes the admin, so set
    `TG_ADMIN_USER_ID` if the bot is reachable by others).
 
@@ -97,25 +105,16 @@ free linked-device slot (four maximum), and update the WhatsApp app.
 
 ### Backfill
 
-Set `TG_BACKFILL=true` to replay Telegram's pending update queue on the first start (when no
-`tg_offset` is stored). Instead of skipping to the newest post, the relay handles the queued
-updates oldest-first in batches of 100, so the backlog is enqueued in channel order and sent at
-`SEND_DELAY_MS`. The usual message-id dedupe applies.
+Set `TG_BACKFILL=true` to replay the updates TDLib still holds on the first start. TDLib keeps
+its own update state in `TDLIB_DATABASE_DIR`: with `TG_BACKFILL=false` it starts from now, with
+`true` it delivers its pending updates oldest-first. The usual message-id dedupe applies.
 
-This is the only history the Bot API exposes: it retains updates for roughly **24 hours**, and
-once an update has been confirmed it cannot be fetched again. Backfill only covers posts Telegram
-queued for this bot (normally since it was added to the channel).
+This cannot reach posts from before the bot was added to the channel. A bot has no access to
+pre-membership history, so arbitrary channel history is not available with a bot token.
 
-To retry after the offset has already been stored, stop the bot and clear the cursor:
-
-```bash
-sqlite3 "$WA_DB_PATH" "DELETE FROM state WHERE key='tg_offset';"
-```
-
-then start with `TG_BACKFILL=true`. This only returns what Telegram still holds — posts the bot
-already polled are gone, so clearing the cursor does not bring back a fully consumed backlog.
-Deleting the DB also works but loses the job queue and dedupe history, so posts already relayed
-once may be sent again.
+To retry, stop the relay, remove the TDLib database directory (`TDLIB_DATABASE_DIR`), and start
+with `TG_BACKFILL=true`. Deleting the relay SQLite DB also resets the job queue and dedupe
+history, so posts already relayed may be sent again.
 
 ## Commands (admin DM only)
 
@@ -124,7 +123,7 @@ once may be sent again.
 | `/start` | register the admin user id, show help |
 | `/login` | new pairing code (60 s cooldown); `/login qr` switches to QR |
 | `/qr` | send a scannable QR photo (refreshes automatically) |
-| `/status` | connection, queue, offset, log stats, uptime |
+| `/status` | connection, queue, last Telegram update, log stats, uptime |
 | `/logs [n]` | last n log lines from the in-memory ring buffer |
 | `/debug on\|off` | verbose logging window |
 | `/logout confirm` | unlink the WhatsApp device |
@@ -143,22 +142,25 @@ configurable in the env file.
 | Path | Contents | Loss impact |
 |---|---|---|
 | `WA_AUTH_DIR` | Baileys session (`creds.json` + keys) | must re-pair |
-| `WA_DB_PATH` | update offset, last poll time, job queue, message-id map, channel JID + invite cache, Drizzle migration history | queue/offset reset; may re-fetch posts |
+| `WA_DB_PATH` | last Telegram update, job queue, message-id map, channel JID + invite cache, Drizzle migration history | queue/dedupe reset; may re-fetch posts |
+| `TDLIB_DATABASE_DIR` | TDLib session and update state (encrypted with `TDLIB_ENCRYPTION_KEY`) | bot re-login (automatic); update state lost |
+| `TDLIB_FILES_DIR` | TDLib download cache | re-download media |
 
-Back up both (and the secrets file) before upgrades. The auth directory is a session credential:
-keep it `700`, files `600`, never commit it. `data/` and `.env*` are gitignored.
+Back up all of these (and the secrets file) before upgrades. The auth and TDLib directories are
+session credentials: keep them `700`, files `600`, never commit them. `data/` and `.env*` are
+gitignored.
 
 A logged-out session clears `WA_AUTH_DIR`, notifies the admin, and requests a fresh pairing code
 automatically.
 
 ## Limits and known caveats
 
-- Telegram Bot API downloads cap at 20 MB (`MAX_MEDIA_MB`); larger media is replaced by a short
-  notice.
+- Telegram media is fetched through TDLib, so the old 20 MB Bot API download cap no longer
+  applies. There is no relay-side size limit: WhatsApp enforces its own media limits, and a
+  rejected upload is logged and skipped.
 - Unsupported types are skipped and logged. With `RELAY_EDITS=true`, text and media-caption
   edits are applied to the original WhatsApp message; edits that change the post type or replace
-  media without a caption change are skipped. Deletions are not relayed (the Bot API does not
-  push channel post deletions).
+  media without a caption change are skipped. Deletions are not relayed.
 - Albums are relayed as sequential messages, caption on the first.
 - WhatsApp Channels cannot hold documents. **PDFs** are rendered to one JPEG per page and posted in
   order; WhatsApp groups consecutive channel images into an automatic album. Pages carry **no
@@ -167,11 +169,11 @@ automatically.
   `PDF_MAX_PAGES` (default 30) caps the pages, and a longer
   PDF gets a truncation notice. Other documents (DOCX, XLSX, …), locations and contacts get a text
   notice with the file name/caption instead, and the job is marked `skipped`.
-- Without `TG_BACKFILL`, the first run starts from the latest Telegram update. `TG_BACKFILL`
-  only reaches what the Bot API still has queued (~24h); arbitrary channel history needs an
-  MTProto user client, not a bot token.
-- Telegram keeps undelivered updates for about **24 hours**. Posts sent during a longer outage
-  are gone, and `/status` shows the last poll time so the gap is visible.
+- Without `TG_BACKFILL`, TDLib starts from now. `TG_BACKFILL=true` replays what TDLib still has;
+  a bot cannot read posts from before it was added to the channel, so arbitrary history is not
+  available with a bot token.
+- TDLib persists its update state in `TDLIB_DATABASE_DIR`. `/status` shows the last Telegram
+  update so an outage gap is visible.
 - Formatting is plain text in v1; Telegram entities are not converted to WhatsApp markdown.
 - WhatsApp linked devices stop working after roughly 14 days without the primary phone; keep it
   online periodically.

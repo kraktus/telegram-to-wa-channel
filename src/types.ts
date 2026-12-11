@@ -14,10 +14,20 @@ export type PostKind =
   | 'unsupported'
 
 export interface PostMedia {
-  fileId: string
+  /** TDLib file id (local to the TDLib database). */
+  fileId: number
   fileSize?: number
   fileName?: string
   mimeType?: string
+}
+
+/** A downloaded Telegram media item, buffered or written to disk. */
+export interface MediaHandle {
+  kind: 'buffer' | 'file'
+  buffer?: Buffer
+  path?: string
+  size: number
+  mime?: string
 }
 
 export interface PollExtra {

@@ -317,12 +317,11 @@ export interface SendDeps {
 `TdlMediaDownloader.download(post)`:
 
 1. If `post.media` is missing → let the existing text fallback handle it.
-2. Check `post.media.fileSize > MAX_MEDIA_MB` → permanent "media too large" notice.
-3. Try `downloadFile({ file_id: post.media.fileId, priority: 32, offset: 0, limit: 0,
-   synchronous: true })`.
-4. If the file id is stale (TDLib DB reset), `getMessage({ chat_id, message_id })` and pull
+2. Download with `downloadFile({ file_id: post.media.fileId, priority: 32, offset: 0, limit: 0,
+   synchronous: true })`. There is no relay-side size cap: WhatsApp enforces its own limits.
+3. If the file id is stale (TDLib DB reset), `getMessage({ chat_id, message_id })` and pull
    the file from the content, then retry.
-5. `downloadFile` returns a `file`; use `local.path` if
+4. `downloadFile` returns a `file`; use `local.path` if
    `local.is_downloading_completed`, otherwise wait for `updateFile` progress.
 6. Return `MediaHandle{ kind: 'file', path, size, mime }` for files above a small in-memory
    threshold; return `{ kind: 'buffer' }` for small ones (e.g. stickers, QR-sized images).
@@ -348,7 +347,6 @@ export interface SendDeps {
 | Failure | Class | Action |
 |---|---|---|
 | `message not found` / stale file id | permanent after fallback | fallback notice |
-| file > `MAX_MEDIA_MB` | permanent | "media too large" notice |
 | 420 `FLOOD_WAIT_<n>` | retryable | wait `n` s, re-queue with existing backoff |
 | 401/403, bot removed from channel | permanent for run | degrade, alert admin, no tight retry |
 | network / `500` / connection state | retryable | TDLib reconnect + worker backoff |
@@ -376,11 +374,6 @@ TDLIB_ENCRYPTION_KEY=
 TDLIB_DATABASE_DIR=./data/database
 TDLIB_FILES_DIR=./data/files
 TDLIB_DOWNLOAD_TIMEOUT_MS=600000
-
-# Overall media ceiling for Telegram files.
-MAX_MEDIA_MB=256
-# WhatsApp's own video ceiling; above this needs compression.
-WA_MAX_VIDEO_MB=64
 ```
 
 `TELEGRAM_BOT_TOKEN` is optional and defaults to the existing `TG_BOT_TOKEN`; keep
@@ -401,8 +394,6 @@ WA_MAX_VIDEO_MB=64
   `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`/`TDLIB_ENCRYPTION_KEY`/bot token are missing.
 - `TG_SOURCE_CHAT_ID` must be a numeric channel id (e.g. `-100…`); reject `@username`.
 - Create `TDLIB_DATABASE_DIR` and `TDLIB_FILES_DIR` with `700`.
-- Warn if `MAX_MEDIA_MB <= 20` (TDLib can do better) or `WA_MAX_VIDEO_MB` is above the
-  WhatsApp experiment ceiling.
 - Warn if `TG_ADMIN_USER_ID` is unset until `/start` registers it.
 
 ## 10. Dependencies & build
@@ -468,7 +459,8 @@ path can be restored without a revert; delete it in Phase 5.
 - Replace `src/relay/media.ts` with the TDLib downloader.
 - Update `SendDeps.download(post)` and the PDF path.
 - Stream large files through Baileys; cleanup + startup sweep.
-- Raise `MAX_MEDIA_MB`; enforce `WA_MAX_VIDEO_MB` with a fallback notice.
+- No relay-side size cap; WhatsApp's own media limits apply, and rejected uploads are
+  logged/skipped.
 
 ### Phase 4 — admin surface (0.5–1 day)
 
@@ -490,7 +482,7 @@ path can be restored without a revert; delete it in Phase 5.
 ### Phase 6 — optional capabilities (later)
 
 - Relay deletions (TDLib provides `updateDeleteMessages`; WhatsApp can delete via Baileys).
-- Video compression with ffmpeg to fit `WA_MAX_VIDEO_MB`.
+- Optional ffmpeg compression if WhatsApp rejects very large videos.
 - Full-history backfill is **not** possible with a bot; do not promise it.
 
 ## 12. Test plan
@@ -502,8 +494,8 @@ Unit (vitest):
 - update router: channel post → enqueue; private command → router; outgoing ignored;
   non-admin ignored; edit → `enqueueEdit`; duplicate → ignored.
 - album debounce with `media_album_id`.
-- media routing: stale file id falls back to `getMessage`; >`MAX_MEDIA_MB` permanent;
-  timeout → cancel + retryable; successful path returns a file handle and cleans up.
+- media routing: stale file id falls back to `getMessage`; timeout → cancel + retryable;
+  successful path returns a file handle and cleans up.
 - admin transport: `sendText`, `sendPhoto` temp file cleanup, `deleteMessages`.
 - pairing code/QR/clear with a fake transport.
 - log sink still chunks/redacts when wired to TDLib.
@@ -533,7 +525,7 @@ Regression:
 | TDLib update gap after long downtime | missed posts | TDLib update state in `databaseDirectory`; bot history is not guaranteed; status shows last update |
 | Single point of failure: TDLib crash/close | no Telegram I/O | auto re-create + `loginAsBot`, health endpoint, loud admin alert |
 | Native addon/prebuilt mismatch on arm64 | startup failure | pin versions, verify `getTdjson()`, CI on arm64 |
-| Large file OOM | relay crash | stream/path handle, disk guard, `WA_MAX_VIDEO_MB`, ffmpeg compression |
+| Large file OOM | relay crash | stream/path handle, disk guard, optional ffmpeg compression |
 | Disk growth (TDLib files) | disk full | cleanup after send, startup sweep, `deleteFile`, monitor |
 | Stale TDLib file ids in queued jobs | download failures | re-resolve via `getMessage`; drain old queue before switch |
 | Admin DM features regress in the rewrite | cannot pair/recover | port tests first; temporary `TELEGRAM_IMPL` rollback switch |
@@ -546,17 +538,15 @@ Regression:
    attempt `getChatHistory` for a bounded recent window? Bots cannot read pre-admin history.
 2. **Deletions**: include `updateDeleteMessages` → WhatsApp delete in this migration, or
    defer?
-3. **Video ceiling**: what `WA_MAX_VIDEO_MB` is acceptable before compression is required?
-4. **Rollback window**: keep `TELEGRAM_IMPL=botapi` for one release, or delete Grammy
+3. **Rollback window**: keep `TELEGRAM_IMPL=botapi` for one release, or delete Grammy
    immediately after Phase 0 proves the bot works?
-5. **Encryption key backup**: where is `TDLIB_ENCRYPTION_KEY` stored/backed up? Losing it
+4. **Encryption key backup**: where is `TDLIB_ENCRYPTION_KEY` stored/backed up? Losing it
    means re-creating the TDLib session (bot login is easy, but cached metadata is lost).
 
 ## 15. Success criteria
 
 - The relay runs with **one bot token**, no Grammy, no Bot API daemon, and no user account.
-- A >20 MiB channel video relays end-to-end; a 200 MiB video relays subject to
-  `WA_MAX_VIDEO_MB`/compression.
+- A >20 MiB channel video relays end-to-end; larger videos work up to WhatsApp's own limits.
 - Admin DM commands, pairing code, QR photo, log digests, and `/status` work over TDLib.
 - Killing/restarting the process resumes ingestion from TDLib's persisted state without
   duplicating posts.

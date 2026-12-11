@@ -27,7 +27,7 @@ function makeClient(
     store: store as never,
     logger,
     pairing: { clear: async () => {}, notify: async () => {} } as never,
-    downloadMedia: async () => Buffer.alloc(0),
+    downloadMedia: async () => ({ kind: 'buffer', buffer: Buffer.alloc(0), size: 0 }),
     getAdminUserId: () => undefined
   })
   return { client, store }

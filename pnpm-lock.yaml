@@ -184,18 +184,21 @@ importers:
       file-type:
         specifier: ^22.3.0
         version: 22.3.0
-      grammy:
-        specifier: ^1.46.0
-        version: 1.46.0
       mupdf:
         specifier: ^1.28.6
         version: 1.28.6
       pino:
         specifier: ^10.4.0
         version: 10.4.0
+      prebuilt-tdlib:
+        specifier: ^0.1008071.0
+        version: 0.1008071.0
       qrcode:
         specifier: ^1.5.4
         version: 1.5.4
+      tdl:
+        specifier: ^8.1.0
+        version: 8.1.0
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -408,9 +411,6 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@grammyjs/types@5.0.0':
-    resolution: {integrity: sha512-iq1Qrq1iPKkB8yAa0qSuIURMZOCuqTY5pWy5gHpCeL1oQ+GPadGhw/cDTVE8waJwuCzacUzuIjRv1sESvk7u7A==}
-
   '@hapi/boom@9.1.4':
     resolution: {integrity: sha512-Ls1oH8jaN1vNsqcaHVYJrKmgMcKsC1wcp8bujvXrHaAqD2iDYq3HoOwsxwo09Cuda5R5nC0o0IxlrlTuvPuzSw==}
 
@@ -610,6 +610,48 @@ packages:
 
   '@pinojs/redact@0.4.0':
     resolution: {integrity: sha512-k2ENnmBugE/rzQfEcdWHcCY+/FM3VLzH9cYEsbdsoqrvzAKRhUZeRNhAZvB8OitQJ1TBed3yqWtdjzS6wJKBwg==}
+
+  '@prebuilt-tdlib/darwin-arm64@0.1008071.0':
+    resolution: {integrity: sha512-vBESDiVOeCe54c1l/tQeHYJtnXpeFDV5jc8DmfkEc3q9cSOpzZrsst7pT+V1/xfP05QOi2YmnSjLDO5Va/IT6A==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@prebuilt-tdlib/darwin-x64@0.1008071.0':
+    resolution: {integrity: sha512-MKDwIYJvuXE+Bnah7uhNx5Lf5p8d1BmisMhl0xBuwm87BTftR9AmhllFCuwcaMPcdUjj86WrwvcH/FfSF++52A==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@prebuilt-tdlib/linux-arm64-glibc@0.1008071.0':
+    resolution: {integrity: sha512-t9IxxJswmNeHyFfDTKwCEXXAkCvosIaecDT1Wpx0aPAOqIkPVJ56PIUEGHALgEaGuRUUGyVkRqpDEYpHDe3BlQ==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@prebuilt-tdlib/linux-arm64-musl@0.1008071.0':
+    resolution: {integrity: sha512-KgL7uXX7kG835TO24ehkTyf2pJoj44p7mYn8GW9E9mAZGZH846+KKMU4k8Mw1xk5VB9CCT6scN6uoutyc8yIkQ==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [musl]
+
+  '@prebuilt-tdlib/linux-x64-glibc@0.1008071.0':
+    resolution: {integrity: sha512-SqoVrsqzwcduK1+dmDP6B51wfp5gzHdOXy8Ehw2eAkspm/KiimVXxCi4Uc9uHqXp2BcSGPAYusoF07vuIYOOJQ==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@prebuilt-tdlib/linux-x64-musl@0.1008071.0':
+    resolution: {integrity: sha512-dzQYO+Mfhe9FWBx7bMTb1jKbzNRxuh3noaBYvfq3d1JcZqhbDvMaeo+m2Do63miYmxxg9TjW8ureena1MqPPJQ==}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
+
+  '@prebuilt-tdlib/types@0.1008071.0':
+    resolution: {integrity: sha512-vv0aqr0qOfRBs56Tr5btQv9HvqTG0p3M8wQphT50A+MSZ7C+xoeYohTnLG7IO/emEY296JgVewbcgUhM3VMf7Q==}
+
+  '@prebuilt-tdlib/win32-x64@0.1008071.0':
+    resolution: {integrity: sha512-B9d0mfRUaF/SnotZO7O5QSd+BjOiGj21yledOirk4AT2FTwPH0ech28lwXnepvLSfc/EQpCbMUdisqJNhjgPDA==}
+    cpu: [x64]
+    os: [win32]
 
   '@protobufjs/aspromise@1.1.2':
     resolution: {integrity: sha512-j+gKExEuLmKwvz3OgROXtrJ2UG2x8Ch2YZUxahh+s1F2HZ+wAceUNLkvy6zKCPVRkU++ZWQrdxsUeQXmcg4uoQ==}
@@ -924,10 +966,6 @@ packages:
       link-preview-js:
         optional: true
 
-  abort-controller@3.0.0:
-    resolution: {integrity: sha512-h8lQ8tacZYnR3vNQTgibj+tODHI5/+l06Au2Pcriv/Gmet0eaj4TwWH41sO9wnHDiQsEj19q0drzdWdeAHtweg==}
-    engines: {node: '>=6.5'}
-
   ansi-regex@5.0.1:
     resolution: {integrity: sha512-quJQXlTSUGL2LH9SUXo8VwsY4soanhgo6LNSm84E1LBcE8s3O0wpdiRzyR9z/ZZJMlMWv37qOOb9pdJlMUEKFQ==}
     engines: {node: '>=8'}
@@ -1190,10 +1228,6 @@ packages:
   estree-walker@3.0.3:
     resolution: {integrity: sha512-7RUKfXgSMMkzt6ZuXmqapOurLGPPfgj6l9uRZ7lRGolvk0y2yocc35LdcxKC5PQZdn2DMqioAQ2NoWcrTKmm6g==}
 
-  event-target-shim@5.0.1:
-    resolution: {integrity: sha512-i/2XbnSz/uxRCU6+NdVJgKWDTM427+MqYbkQzD321DuCQJUqOuJKIA0IM2+W2xtYHdKOmZ4dR6fExsd4SXL+WQ==}
-    engines: {node: '>=6'}
-
   eventemitter3@5.0.4:
     resolution: {integrity: sha512-mlsTRyGaPBjPedk6Bvw+aqbsXDtoAyAzm5MO7JgU+yVRyMQ5O8bD4Kcci7BS85f93veegeCPkL8R4GLClnjLFw==}
 
@@ -1236,10 +1270,6 @@ packages:
   get-caller-file@2.0.5:
     resolution: {integrity: sha512-DyFP3BM/3YHTQOCUL/w0OZHR0lpKeGrxotcHWcqNEdnltqFwXVfhEBQ94eIo34AfQpo0rGki4cyIiftY06h2Fg==}
     engines: {node: 6.* || 8.* || >= 10.*}
-
-  grammy@1.46.0:
-    resolution: {integrity: sha512-/8Qw+iisrUdOMk+p2mjEHouMm/BBdBEN1DHh16wiTpRUZkxDG3PxexdjCvR+wvK3LWPdrEvnQbdrwpU954sPhg==}
-    engines: {node: ^12.20.0 || >=14.13.1}
 
   hashery@1.5.1:
     resolution: {integrity: sha512-iZyKG96/JwPz1N55vj2Ie2vXbhu440zfUfJvSwEqEbeLluk7NnapfGqa7LH0mOsnDxTF85Mx8/dyR6HfqcbmbQ==}
@@ -1381,18 +1411,16 @@ packages:
     engines: {node: ^10 || ^12 || ^13.7 || ^14 || >=15.0.1}
     hasBin: true
 
+  node-addon-api@7.1.1:
+    resolution: {integrity: sha512-5m3bsyrjFWE1xf7nz7YXdN4udnVtXK6/Yfgn5qnahL6bCkf2yKt4k3nuTKAtT4r3IG8JNR2ncsIMdZuAzJjHQQ==}
+
   node-addon-api@8.9.2:
     resolution: {integrity: sha512-VijLXbi3UACN69I0JVXJsX4tjACjNoQDgv2gTF6sx2wWEi8tkSg2eX8p5gSIFi8z2+DL3oHmY6OyKce38SDolg==}
     engines: {node: ^18 || ^20 || >= 21}
 
-  node-fetch@2.7.0:
-    resolution: {integrity: sha512-c4FRfUm/dbcWZ7U+1Wq0AwCyFL+3nt2bEw05wfxSz+DWpWsitgmSgYmy2dQdWyKC1694ELPqMs/YzUSNozLt8A==}
-    engines: {node: 4.x || >=6.0.0}
-    peerDependencies:
-      encoding: ^0.1.0
-    peerDependenciesMeta:
-      encoding:
-        optional: true
+  node-gyp-build@4.8.4:
+    resolution: {integrity: sha512-LA4ZjwlnUblHVgq0oBF3Jl/6h/Nvs5fzBLwdEF4nuxnFdsfajde4WfxtJr3CaiH+F6ewcIB/q4jQ4UzPyid+CQ==}
+    hasBin: true
 
   obug@3.0.0:
     resolution: {integrity: sha512-5vvB5+W7ePv+p3uqxi+RcW1XAzLW0/hxt3/4X4Lc4qHudzOhmBiBwOY6DRob4WnanAEGvNcLjF+KNOufrUoEQw==}
@@ -1464,6 +1492,9 @@ packages:
   postcss@8.5.33:
     resolution: {integrity: sha512-RVHEU9/Pp1Fnjr/MpAJsZoADukCKhfIi15OunEYiGktIkYLkPVvC1sioWolGDS7XByMTx9m/IGbro0Js13zhnQ==}
     engines: {node: ^10 || ^12 || >=14}
+
+  prebuilt-tdlib@0.1008071.0:
+    resolution: {integrity: sha512-s0WluXoSnEXjeORQbKZKvSaGFEYX2QcBOtrdDLYO/mwpoSApbliAnsyJvESK+o7g6D+xIYySggsDC/WEo4a5yw==}
 
   process-warning@5.1.1:
     resolution: {integrity: sha512-oCkNVj4OKnKEcocVBcDfiIugN1/cE6rgfT3nCtzeqZPA8+rIxMaQ0xXzIkGP8Gj2qUaP1UR7uhJ1VD8lUCpzCg==}
@@ -1563,6 +1594,10 @@ packages:
     resolution: {integrity: sha512-e6bW3fD6V01DPmcbLfNtn0cjsiHvTKS/hivgbzqYMfHb/nLes4QQ0H5QBxlkPQayF4xv08AvlSgptGwN86Eemw==}
     engines: {node: '>=18'}
 
+  tdl@8.1.0:
+    resolution: {integrity: sha512-idpw60gjJdiJALQg0+6UbxtJTMxVhzZAgCO6QzL81gqBYCkEFjm9zM9HwTTQGeOaAavw4yRHymR68yUUiCoKrA==}
+    engines: {node: '>=16.14.0'}
+
   thread-stream@3.2.0:
     resolution: {integrity: sha512-zLBvqpwr4Esa0kRjcrzGU6zL25lePWaCLMx0RQFrmteozIfeNdaMLpG5U7PeHzvlFkAWaRKA9/KVW4F60iB+qw==}
 
@@ -1585,9 +1620,6 @@ packages:
   token-types@6.2.0:
     resolution: {integrity: sha512-s9euYHM//T3loJtbNUYdbAzsMlvKBeRS+XCLFy+UGosMQH19Hwjap5k19i4PPAEJJBsVIpMpVTxl4fIqCuNfUg==}
     engines: {node: '>=14.16'}
-
-  tr46@0.0.3:
-    resolution: {integrity: sha512-N3WMsuqV66lT30CrXNbEjx4GEwlow3v6rr4mCcv6prnfwhS01rkgyFdjPNBYd9br7LpXV1+Emh01fHnq2Gdgrw==}
 
   tslib@2.9.1:
     resolution: {integrity: sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==}
@@ -1693,14 +1725,8 @@ packages:
       jsdom:
         optional: true
 
-  webidl-conversions@3.0.1:
-    resolution: {integrity: sha512-2JAn3z8AR6rjK8Sm8orRC0h/bcl/DqL7tRPdGZ4I1CjdF+EaMLmYxBHyXuKL849eucPFhvBoxMsflfOb8kxaeQ==}
-
   whatsapp-rust-bridge@0.5.4:
     resolution: {integrity: sha512-yYO1qSs0Fe7tGtnxOFHomocUD6IZtoAgmA4oDFyGIRZ67D3QZk3w7swA6XXFXNQngiyrg2k7tul6IrM3eUFh7A==}
-
-  whatwg-url@5.0.0:
-    resolution: {integrity: sha512-saE57nupxk6v3HY35+jzBwYa0rKSy0XR8JSxZPwgLr7ys0IBzhGviA1/TUGJLmSVqs8pb9AnvICXEuOHLprYTw==}
 
   which-module@2.0.1:
     resolution: {integrity: sha512-iBdZ57RDvnOR9AGBhML2vFZf7h8vmBjhoaZqODJBFWHVtKkDmKuHai3cx5PgVMrX5YDNp27AofYbAwctSS+vhQ==}
@@ -1867,8 +1893,6 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@grammyjs/types@5.0.0': {}
-
   '@hapi/boom@9.1.4':
     dependencies:
       '@hapi/hoek': 9.3.0
@@ -2008,6 +2032,30 @@ snapshots:
   '@oxc-project/types@0.156.0': {}
 
   '@pinojs/redact@0.4.0': {}
+
+  '@prebuilt-tdlib/darwin-arm64@0.1008071.0':
+    optional: true
+
+  '@prebuilt-tdlib/darwin-x64@0.1008071.0':
+    optional: true
+
+  '@prebuilt-tdlib/linux-arm64-glibc@0.1008071.0':
+    optional: true
+
+  '@prebuilt-tdlib/linux-arm64-musl@0.1008071.0':
+    optional: true
+
+  '@prebuilt-tdlib/linux-x64-glibc@0.1008071.0':
+    optional: true
+
+  '@prebuilt-tdlib/linux-x64-musl@0.1008071.0':
+    optional: true
+
+  '@prebuilt-tdlib/types@0.1008071.0':
+    optional: true
+
+  '@prebuilt-tdlib/win32-x64@0.1008071.0':
+    optional: true
 
   '@protobufjs/aspromise@1.1.2': {}
 
@@ -2216,10 +2264,6 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  abort-controller@3.0.0:
-    dependencies:
-      event-target-shim: 5.0.1
-
   ansi-regex@5.0.1: {}
 
   ansi-styles@4.3.0:
@@ -2333,8 +2377,6 @@ snapshots:
     dependencies:
       '@types/estree': 1.0.10
 
-  event-target-shim@5.0.1: {}
-
   eventemitter3@5.0.4: {}
 
   expect-type@1.4.0: {}
@@ -2374,16 +2416,6 @@ snapshots:
     optional: true
 
   get-caller-file@2.0.5: {}
-
-  grammy@1.46.0:
-    dependencies:
-      '@grammyjs/types': 5.0.0
-      abort-controller: 3.0.0
-      debug: 4.4.3
-      node-fetch: 2.7.0
-    transitivePeerDependencies:
-      - encoding
-      - supports-color
 
   hashery@1.5.1:
     dependencies:
@@ -2496,11 +2528,11 @@ snapshots:
 
   nanoid@3.3.20: {}
 
+  node-addon-api@7.1.1: {}
+
   node-addon-api@8.9.2: {}
 
-  node-fetch@2.7.0:
-    dependencies:
-      whatwg-url: 5.0.0
+  node-gyp-build@4.8.4: {}
 
   obug@3.0.0: {}
 
@@ -2594,6 +2626,17 @@ snapshots:
       nanoid: 3.3.20
       picocolors: 1.1.1
       source-map-js: 1.2.2
+
+  prebuilt-tdlib@0.1008071.0:
+    optionalDependencies:
+      '@prebuilt-tdlib/darwin-arm64': 0.1008071.0
+      '@prebuilt-tdlib/darwin-x64': 0.1008071.0
+      '@prebuilt-tdlib/linux-arm64-glibc': 0.1008071.0
+      '@prebuilt-tdlib/linux-arm64-musl': 0.1008071.0
+      '@prebuilt-tdlib/linux-x64-glibc': 0.1008071.0
+      '@prebuilt-tdlib/linux-x64-musl': 0.1008071.0
+      '@prebuilt-tdlib/types': 0.1008071.0
+      '@prebuilt-tdlib/win32-x64': 0.1008071.0
 
   process-warning@5.1.1: {}
 
@@ -2729,6 +2772,14 @@ snapshots:
     dependencies:
       '@tokenizer/token': 0.3.0
 
+  tdl@8.1.0:
+    dependencies:
+      debug: 4.4.3
+      node-addon-api: 7.1.1
+      node-gyp-build: 4.8.4
+    transitivePeerDependencies:
+      - supports-color
+
   thread-stream@3.2.0:
     dependencies:
       real-require: 0.2.0
@@ -2751,8 +2802,6 @@ snapshots:
       '@borewit/text-codec': 0.2.3
       '@tokenizer/token': 0.3.0
       ieee754: 1.2.1
-
-  tr46@0.0.3: {}
 
   tslib@2.9.1: {}
 
@@ -2823,14 +2872,7 @@ snapshots:
     transitivePeerDependencies:
       - msw
 
-  webidl-conversions@3.0.1: {}
-
   whatsapp-rust-bridge@0.5.4: {}
-
-  whatwg-url@5.0.0:
-    dependencies:
-      tr46: 0.0.3
-      webidl-conversions: 3.0.1
 
   which-module@2.0.1: {}
 

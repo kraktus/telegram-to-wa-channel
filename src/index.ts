@@ -1,5 +1,4 @@
 import http from 'node:http'
-import { Bot } from 'grammy'
 import { bootstrapEnv, loadConfig, type Config } from './config.js'
 import { createLogger } from './logger.js'
 import {
@@ -12,16 +11,47 @@ import { Store } from './store/db.js'
 import { TelegramClient, type AdminController } from './telegram/client.js'
 import { TelegramLogSink } from './telegram/log-sink.js'
 import { PairingService } from './telegram/pairing.js'
-import { downloadTelegramFile } from './relay/media.js'
+import { createTdlClient } from './telegram/tdl.js'
+import { downloadTdMedia } from './relay/media.js'
 import { WhatsAppClient } from './whatsapp/client.js'
-import type { NormalizedPost } from './types.js'
+import type { MediaHandle, NormalizedPost } from './types.js'
+
+class LazyController implements AdminController {
+  private inner?: AdminController
+
+  set(controller: AdminController): void {
+    this.inner = controller
+  }
+
+  private get(): AdminController {
+    if (!this.inner) throw new Error('admin controller is not ready')
+    return this.inner
+  }
+
+  requestLogin(): Promise<string> {
+    return this.get().requestLogin()
+  }
+
+  requestQr(): Promise<string> {
+    return this.get().requestQr()
+  }
+
+  logout(): Promise<string> {
+    return this.get().logout()
+  }
+
+  status(): Promise<string> {
+    return this.get().status()
+  }
+}
 
 class Controller implements AdminController {
   constructor(
     private readonly wa: WhatsAppClient,
     private readonly store: Store,
     private readonly sink: TelegramLogSink,
-    private readonly config: Config
+    private readonly config: Config,
+    private readonly telegramStatus: () => string
   ) {}
 
   async requestLogin(): Promise<string> {
@@ -42,17 +72,18 @@ class Controller implements AdminController {
   async status(): Promise<string> {
     const counts = this.store.counts()
     const sinkStats = this.sink.stats()
-    const offset = this.store.getState('tg_offset')
-    const lastPollAt = this.store.getState('tg_last_poll_at')
+    const lastUpdateAt = this.store.getState('tg_last_update_at')
     const lastRelayAt = this.store.getState('last_relay_at')
     const uptime = Math.floor(process.uptime())
 
     return [
+      this.telegramStatus(),
       this.wa.status(),
       `Queue: ${counts.pending} pending, ${counts.sending} sending, ${counts.done} done, ` +
         `${counts.failed} failed, ${counts.skipped} skipped`,
-      `Telegram offset: ${offset ?? 'none'}`,
-      `Last poll: ${lastPollAt ? new Date(Number(lastPollAt)).toISOString() : 'never'}`,
+      `Last Telegram update: ${
+        lastUpdateAt ? new Date(Number(lastUpdateAt)).toISOString() : 'never'
+      }`,
       `Last relay: ${lastRelayAt ? new Date(Number(lastRelayAt)).toISOString() : 'never'}`,
       `Logs: ${sinkStats.queued} queued, ${sinkStats.dropped} dropped` +
         (sinkStats.paused ? ' (paused)' : ''),
@@ -117,44 +148,22 @@ async function main(): Promise<void> {
     digestMs: config.LOG_DIGEST_MS
   })
   const logger = createLogger(config, sink)
-  const bot = new Bot(config.TG_BOT_TOKEN)
 
-  let telegram: TelegramClient | undefined
-  const getAdminUserId = (): number | undefined =>
-    telegram?.getAdminUserId() ?? config.TG_ADMIN_USER_ID
+  const tdl = createTdlClient(config)
+  const lazyController = new LazyController()
 
-  const pairing = new PairingService({ bot, logger, getAdminUserId })
-
-  const downloadMedia = (fileId: string): Promise<Buffer> =>
-    downloadTelegramFile(
-      bot.api,
-      config.TG_BOT_TOKEN,
-      fileId,
-      config.MAX_MEDIA_MB * 1024 * 1024,
-      logger
-    )
-
-  const wa = new WhatsAppClient({
-    config,
-    store,
-    logger,
-    pairing,
-    downloadMedia,
-    getAdminUserId
-  })
-
-  const controller = new Controller(wa, store, sink, config)
-
-  telegram = new TelegramClient({
-    bot,
+  let wa: WhatsAppClient | undefined
+  const telegram = new TelegramClient({
+    client: tdl,
+    restartClient: () => createTdlClient(config),
     config,
     store,
     logger,
     sink,
-    controller,
+    controller: lazyController,
     onAdminKnown: userId => {
       logger.info({ userId }, 'admin DM target registered')
-      if (!config.DRY_RUN && !wa.isRegistered()) {
+      if (!config.DRY_RUN && wa && !wa.isRegistered()) {
         const request =
           wa.getLoginMethod() === 'qr' ? wa.requestQrCode() : wa.requestPairingCode('initial')
         void request.catch(error => {
@@ -167,10 +176,32 @@ async function main(): Promise<void> {
     }
   })
 
+  const getAdminUserId = (): number | undefined =>
+    telegram.getAdminUserId() ?? config.TG_ADMIN_USER_ID
+
+  const pairing = new PairingService({
+    transport: telegram,
+    logger,
+    getAdminUserId
+  })
+
+  const downloadMedia = (post: NormalizedPost): Promise<MediaHandle> =>
+    downloadTdMedia(tdl, post, config.TDLIB_DOWNLOAD_TIMEOUT_MS, logger)
+
+  wa = new WhatsAppClient({
+    config,
+    store,
+    logger,
+    pairing,
+    downloadMedia,
+    getAdminUserId
+  })
+
+  const controller = new Controller(wa, store, sink, config, () => telegram.statusLine())
+  lazyController.set(controller)
+
   sink.attach(async text => {
-    const adminUserId = telegram?.getAdminUserId()
-    if (!adminUserId) throw new Error('admin user id unknown')
-    await bot.api.sendMessage(adminUserId, text)
+    await telegram.sendTextToAdmin(text)
   })
 
   logger.info(
@@ -212,6 +243,7 @@ async function main(): Promise<void> {
   let closeHealth: (() => void) | undefined
   if (config.HEALTH_PORT) {
     closeHealth = startHealthServer(config.HEALTH_PORT, () => ({
+      telegram: telegram.statusLine(),
       waReady: wa.isReady(),
       queueDepth: store.queueDepth(),
       counts: store.counts(),
@@ -253,7 +285,7 @@ async function main(): Promise<void> {
     failed = true
     logger.fatal(
       { reason: error instanceof Error ? error.message : String(error) },
-      'telegram polling failed'
+      'telegram client failed'
     )
   } finally {
     abort.abort()
@@ -262,6 +294,7 @@ async function main(): Promise<void> {
 
   await workerTask
   await wa.stop()
+  await telegram.stop()
   closeHealth?.()
   store.close()
   await Promise.race([

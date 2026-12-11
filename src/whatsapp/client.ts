@@ -15,7 +15,7 @@ import type { Config } from '../config.js'
 import { PermanentError } from '../errors.js'
 import type { AppLogger } from '../logger.js'
 import type { Store } from '../store/db.js'
-import type { NormalizedPost } from '../types.js'
+import type { MediaHandle, NormalizedPost } from '../types.js'
 import type { PairingService } from '../telegram/pairing.js'
 import type { WaMessageKey } from '../relay/worker.js'
 import { isPdf, renderPdfPages, type PdfRenderResult } from '../relay/pdf.js'
@@ -26,7 +26,7 @@ export interface WhatsAppClientOptions {
   store: Store
   logger: AppLogger
   pairing: PairingService
-  downloadMedia: (fileId: string) => Promise<Buffer>
+  downloadMedia: (post: NormalizedPost) => Promise<MediaHandle>
   getAdminUserId: () => number | undefined
 }
 
@@ -112,7 +112,7 @@ export class WhatsAppClient {
   private readonly store: Store
   private readonly logger: AppLogger
   private readonly pairing: PairingService
-  private readonly downloadMedia: (fileId: string) => Promise<Buffer>
+  private readonly downloadMedia: (post: NormalizedPost) => Promise<MediaHandle>
   private readonly getAdminUserId: () => number | undefined
 
   private sock?: WASocket
@@ -638,31 +638,35 @@ export class WhatsAppClient {
       logger: this.logger
     })
 
-    let sent: WAMessage | undefined
     try {
-      sent = await this.sock.sendMessage(jid, outgoing.content as AnyMessageContent)
-    } catch (error) {
-      const code = statusCodeOf(error)
-      if (code === 403 || code === 400 || code === 404) {
-        throw new PermanentError(`WhatsApp rejected the message (HTTP ${code})`)
-      }
-      throw error
-    }
-
-    if (!sent?.key?.id) throw new Error('WhatsApp did not acknowledge the message')
-
-    if (outgoing.followUp) {
+      let sent: WAMessage | undefined
       try {
-        await this.sock.sendMessage(jid, { text: outgoing.followUp })
+        sent = await this.sock.sendMessage(jid, outgoing.content as AnyMessageContent)
       } catch (error) {
-        this.logger.warn(
-          { reason: error instanceof Error ? error.message : String(error) },
-          'follow-up text failed'
-        )
+        const code = statusCodeOf(error)
+        if (code === 403 || code === 400 || code === 404) {
+          throw new PermanentError(`WhatsApp rejected the message (HTTP ${code})`)
+        }
+        throw error
       }
-    }
 
-    return { jid, messageId: sent.key.id }
+      if (!sent?.key?.id) throw new Error('WhatsApp did not acknowledge the message')
+
+      if (outgoing.followUp) {
+        try {
+          await this.sock.sendMessage(jid, { text: outgoing.followUp, linkPreview: null })
+        } catch (error) {
+          this.logger.warn(
+            { reason: error instanceof Error ? error.message : String(error) },
+            'follow-up text failed'
+          )
+        }
+      }
+
+      return { jid, messageId: sent.key.id }
+    } finally {
+      await outgoing.cleanup?.()
+    }
   }
 
   /**
@@ -678,9 +682,9 @@ export class WhatsAppClient {
     if (!media) throw new PermanentError('PDF post without media')
     if (!this.sock) throw new Error('whatsapp is not connected')
 
-    let buffer: Buffer
+    let handle: MediaHandle
     try {
-      buffer = await this.downloadMedia(media.fileId)
+      handle = await this.downloadMedia(post)
     } catch (error) {
       await this.sendNewsletterFallback(
         jid,
@@ -692,94 +696,109 @@ export class WhatsAppClient {
       )
     }
 
-    let rendered: PdfRenderResult
     try {
-      rendered = await renderPdfPages(buffer, { maxPages: this.config.PDF_MAX_PAGES })
-    } catch (error) {
-      await this.sendNewsletterFallback(
-        jid,
-        post,
-        'The PDF could not be converted to images, so it was not relayed.'
-      )
-      throw new PermanentError(
-        `could not render the PDF: ${error instanceof Error ? error.message : String(error)}`
-      )
-    }
+      const buffer =
+        handle.kind === 'buffer' && handle.buffer
+          ? handle.buffer
+          : handle.path
+            ? await fs.readFile(handle.path)
+            : undefined
+      if (!buffer) throw new PermanentError('PDF download returned no data')
 
-    if (rendered.pages.length === 0) {
-      await this.sendNewsletterFallback(
-        jid,
-        post,
-        'The PDF has no renderable pages, so it was not relayed.'
-      )
-      throw new PermanentError('PDF has no renderable pages')
-    }
-
-    let firstMessageId: string | undefined
-
-    // The title (file name without .pdf) and any caption go first as their own
-    // update. Text on the images themselves would break the automatic album.
-    const title = pdfTitle(post)
-    const caption = firstMediaCaption(post)
-    const heading = [title, caption && caption !== title ? caption : undefined]
-      .filter((line): line is string => Boolean(line))
-      .join('\n\n')
-
-    if (heading) {
+      let rendered: PdfRenderResult
       try {
-        await this.sock.sendMessage(jid, { text: heading })
+        rendered = await renderPdfPages(buffer, { maxPages: this.config.PDF_MAX_PAGES })
       } catch (error) {
-        this.logger.warn(
-          { reason: error instanceof Error ? error.message : String(error) },
-          'could not post the PDF heading'
+        await this.sendNewsletterFallback(
+          jid,
+          post,
+          'The PDF could not be converted to images, so it was not relayed.'
+        )
+        throw new PermanentError(
+          `could not render the PDF: ${error instanceof Error ? error.message : String(error)}`
         )
       }
-    }
 
-    for (const [index, page] of rendered.pages.entries()) {
-      let sent: WAMessage | undefined
-      try {
-        sent = await this.sock.sendMessage(jid, { image: page.data })
-      } catch (error) {
-        const code = statusCodeOf(error)
-        if (code === 400 || code === 403 || code === 404) {
-          throw new PermanentError(`WhatsApp rejected PDF page ${index + 1} (HTTP ${code})`)
+      if (rendered.pages.length === 0) {
+        await this.sendNewsletterFallback(
+          jid,
+          post,
+          'The PDF has no renderable pages, so it was not relayed.'
+        )
+        throw new PermanentError('PDF has no renderable pages')
+      }
+
+      let firstMessageId: string | undefined
+
+      // The title (file name without .pdf) and any caption go first as their own
+      // update. Text on the images themselves would break the automatic album.
+      const title = pdfTitle(post)
+      const caption = firstMediaCaption(post)
+      const heading = [title, caption && caption !== title ? caption : undefined]
+        .filter((line): line is string => Boolean(line))
+        .join('\n\n')
+
+      if (heading) {
+        try {
+          await this.sock.sendMessage(jid, { text: heading, linkPreview: null })
+        } catch (error) {
+          this.logger.warn(
+            { reason: error instanceof Error ? error.message : String(error) },
+            'could not post the PDF heading'
+          )
         }
-        throw error
       }
 
-      if (!sent?.key?.id) throw new Error('WhatsApp did not acknowledge a PDF page')
-      if (!firstMessageId) firstMessageId = sent.key.id
-      if (index < rendered.pages.length - 1) await sleep(150)
-    }
+      for (const [index, page] of rendered.pages.entries()) {
+        let sent: WAMessage | undefined
+        try {
+          sent = await this.sock.sendMessage(jid, { image: page.data })
+        } catch (error) {
+          const code = statusCodeOf(error)
+          if (code === 400 || code === 403 || code === 404) {
+            throw new PermanentError(`WhatsApp rejected PDF page ${index + 1} (HTTP ${code})`)
+          }
+          throw error
+        }
 
-    if (rendered.truncated) {
-      const name = post.media?.fileName ? `“${post.media.fileName}”` : 'The PDF'
-      try {
-        await this.sock.sendMessage(jid, {
-          text:
-            `${name} has ${rendered.totalPages} pages; only the first ` +
-            `${rendered.pages.length} were posted.`
-        })
-      } catch (error) {
-        this.logger.warn(
-          { reason: error instanceof Error ? error.message : String(error) },
-          'could not post the PDF truncation notice'
-        )
+        if (!sent?.key?.id) throw new Error('WhatsApp did not acknowledge a PDF page')
+        if (!firstMessageId) firstMessageId = sent.key.id
+        if (index < rendered.pages.length - 1) await sleep(150)
+      }
+
+      if (rendered.truncated) {
+        const name = post.media?.fileName ? `“${post.media.fileName}”` : 'The PDF'
+        try {
+          await this.sock.sendMessage(jid, {
+            text:
+              `${name} has ${rendered.totalPages} pages; only the first ` +
+              `${rendered.pages.length} were posted.`,
+            linkPreview: null
+          })
+        } catch (error) {
+          this.logger.warn(
+            { reason: error instanceof Error ? error.message : String(error) },
+            'could not post the PDF truncation notice'
+          )
+        }
+      }
+
+      this.logger.info(
+        {
+          pages: rendered.pages.length,
+          totalPages: rendered.totalPages,
+          truncated: rendered.truncated
+        },
+        'PDF pages relayed'
+      )
+
+      if (!firstMessageId) throw new Error('no PDF page was sent')
+      return { jid, messageId: firstMessageId }
+    } finally {
+      if (handle.kind === 'file' && handle.path) {
+        await fs.rm(handle.path, { force: true })
       }
     }
-
-    this.logger.info(
-      {
-        pages: rendered.pages.length,
-        totalPages: rendered.totalPages,
-        truncated: rendered.truncated
-      },
-      'PDF pages relayed'
-    )
-
-    if (!firstMessageId) throw new Error('no PDF page was sent')
-    return { jid, messageId: firstMessageId }
   }
 
   /**
@@ -793,7 +812,7 @@ export class WhatsAppClient {
   ): Promise<void> {
     const text = newsletterFallbackText(post, reason)
     try {
-      await this.sock?.sendMessage(jid, { text })
+      await this.sock?.sendMessage(jid, { text, linkPreview: null })
     } catch (error) {
       this.logger.warn(
         {
@@ -838,6 +857,8 @@ export class WhatsAppClient {
         throw new PermanentError(`WhatsApp rejected the edit (HTTP ${code})`)
       }
       throw error
+    } finally {
+      await outgoing.cleanup?.()
     }
   }
 

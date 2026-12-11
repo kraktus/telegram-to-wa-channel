@@ -182,10 +182,15 @@ export class TelegramLogSink extends Writable {
     try {
       await this.sender(next)
     } catch (error) {
-      const typed = error as { error_code?: number; parameters?: { retry_after?: number } }
-      if (typed.error_code === 403) {
+      const typed = error as {
+        error_code?: number
+        code?: number
+        parameters?: { retry_after?: number }
+      }
+      const code = typed.error_code ?? typed.code
+      if (code === 403) {
         this.paused = true
-      } else if (typed.error_code === 429) {
+      } else if (code === 429) {
         const retryAfter = typed.parameters?.retry_after ?? 5
         this.tokens = 0
         this.lastRefill = Date.now() + retryAfter * 1000

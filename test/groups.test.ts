@@ -15,7 +15,7 @@ function post(messageId: number, groupId?: string): NormalizedPost {
     sourceMessageId: messageId,
     mediaGroupId: groupId,
     kind: 'photo',
-    media: { fileId: `f-${messageId}` },
+    media: { fileId: messageId },
     date: 1_700_000_000
   }
 }
